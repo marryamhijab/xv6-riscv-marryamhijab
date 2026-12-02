@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "syscall.h"
 #include "defs.h"
+#include "sysinfo.h"
 
 // Fetch the uint64 at addr from the current process.
 int
@@ -103,6 +104,7 @@ extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
+extern uint64 sys_sysinfo(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -130,8 +132,48 @@ static uint64 (*syscalls[])(void) = {
   [SYS_mkdir]   = sys_mkdir,
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
+  [SYS_sysinfo] = sys_sysinfo,
   // clang-format on
 };
+
+struct spinlock syscall_stats_lock;
+static uint64 syscall_counts[NSYSCALL];
+
+void
+syscallstatsinit(void)
+{
+  initlock(&syscall_stats_lock, "syscall_stats");
+}
+
+void
+getsyscallstats(struct sysinfo *info)
+{
+  uint64 total = 0;
+  int most = -1;
+  int least = -1;
+  uint64 most_count = 0;
+  uint64 least_count = 0;
+
+  acquire(&syscall_stats_lock);
+  for (int i = 1; i < NSYSCALL; i++) {
+    info->syscall_counts[i] = syscall_counts[i];
+    total += syscall_counts[i];
+    if (syscall_counts[i] != 0 &&
+        (least == -1 || syscall_counts[i] < least_count)) {
+      least = i;
+      least_count = syscall_counts[i];
+    }
+    if (syscall_counts[i] > most_count) {
+      most = i;
+      most_count = syscall_counts[i];
+    }
+  }
+  info->syscall_counts[0] = 0;
+  info->total_syscalls = total;
+  info->most_used_syscall = most;
+  info->least_used_syscall = least;
+  release(&syscall_stats_lock);
+}
 
 void
 syscall(void)
@@ -141,6 +183,9 @@ syscall(void)
 
   num = p->trapframe->a7;
   if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+    acquire(&syscall_stats_lock);
+    syscall_counts[num]++;
+    release(&syscall_stats_lock);
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
     p->trapframe->a0 = syscalls[num]();

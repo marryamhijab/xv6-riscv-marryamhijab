@@ -173,6 +173,11 @@ clockintr()
     release(&tickslock);
   }
 
+  if (myproc() != 0)
+    cpu_tick_busy();
+  else
+    cpu_tick_idle();
+
   // ask for the next timer interrupt. this also clears
   // the interrupt request. 1000000 is about a tenth
   // of a second.

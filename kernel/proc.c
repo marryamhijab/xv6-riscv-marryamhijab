@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "sysinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -25,6 +26,24 @@ extern char trampoline[]; // trampoline.S
 // memory model when using p->parent.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
+struct spinlock procstats_lock;
+static uint64 total_processes;
+static uint64 completed_processes;
+static uint64 cpu_busy_ticks;
+static uint64 cpu_idle_ticks;
+static uint64 context_switches;
+
+void
+cpu_tick_busy(void)
+{
+  __atomic_fetch_add(&cpu_busy_ticks, 1, __ATOMIC_RELAXED);
+}
+
+void
+cpu_tick_idle(void)
+{
+  __atomic_fetch_add(&cpu_idle_ticks, 1, __ATOMIC_RELAXED);
+}
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -51,11 +70,75 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&procstats_lock, "procstats");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
   }
+}
+
+// Collect the centralized statistics snapshot.
+// This snapshot is not globally atomic across subsystems: each subsystem is
+// sampled under its own lock, while scheduling and allocation may continue.
+// Fields are zeroed first so unavailable or zero-valued counters are never
+// copied from uninitialized kernel memory.
+void
+getprocstats(struct sysinfo *info)
+{
+  struct proc *p;
+  uint64 active = 0;
+  uint64 running = 0;
+  uint64 runnable = 0;
+  uint64 sleeping = 0;
+  uint64 zombies = 0;
+  uint xticks;
+
+  memset(info, 0, sizeof(*info));
+
+  acquire(&tickslock);
+  xticks = ticks;
+  release(&tickslock);
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNING) {
+      running++;
+      active++;
+    } else if (p->state == RUNNABLE) {
+      runnable++;
+      active++;
+    } else if (p->state == SLEEPING) {
+      sleeping++;
+      active++;
+    } else if (p->state == ZOMBIE) {
+      zombies++;
+    }
+    release(&p->lock);
+  }
+
+  acquire(&procstats_lock);
+  info->uptime = xticks;
+  info->total_processes = total_processes;
+  info->active_processes = active;
+  info->completed_processes = completed_processes;
+  info->running_processes = running;
+  info->runnable_processes = runnable;
+  info->sleeping_processes = sleeping;
+  info->zombie_processes = zombies;
+  release(&procstats_lock);
+
+  uint64 busy = __atomic_load_n(&cpu_busy_ticks, __ATOMIC_RELAXED);
+  uint64 idle = __atomic_load_n(&cpu_idle_ticks, __ATOMIC_RELAXED);
+  uint64 switches =
+      __atomic_load_n(&context_switches, __ATOMIC_RELAXED);
+  info->total_cpu_time = busy + idle;
+  info->cpu_idle_time = idle;
+  info->context_switches = switches;
+  info->cpu_utilization =
+      info->total_cpu_time ? (busy * 100) / info->total_cpu_time : 0;
+  getmemstats(info);
+  getsyscallstats(info);
 }
 
 // Must be called with interrupts disabled,
@@ -221,11 +304,16 @@ userinit(void)
   struct proc *p;
 
   p = allocproc();
+  if (p == 0)
+    panic("userinit: no process");
   initproc = p;
 
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+  acquire(&procstats_lock);
+  total_processes++;
+  release(&procstats_lock);
 
   release(&p->lock);
 }
@@ -299,6 +387,9 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  acquire(&procstats_lock);
+  total_processes++;
+  release(&procstats_lock);
   release(&np->lock);
 
   return pid;
@@ -356,6 +447,9 @@ kexit(int status)
 
   p->xstate = status;
   p->state = ZOMBIE;
+  acquire(&procstats_lock);
+  completed_processes++;
+  release(&procstats_lock);
 
   release(&wait_lock);
 
@@ -450,6 +544,7 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        __atomic_fetch_add(&context_switches, 1, __ATOMIC_RELAXED);
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.

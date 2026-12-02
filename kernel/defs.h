@@ -9,6 +9,7 @@ struct spinlock;
 struct sleeplock;
 struct stat;
 struct superblock;
+struct sysinfo;
 
 // bio.c
 void            binit(void);
@@ -59,6 +60,7 @@ void            ireclaim(int);
 // kalloc.c
 void*           kalloc(void);
 void            kfree(void *);
+void            getmemstats(struct sysinfo *);
 void            kinit(void);
 
 // log.c
@@ -137,6 +139,11 @@ void            argaddr(int, uint64 *);
 int             fetchstr(uint64, char*, int);
 int             fetchaddr(uint64, uint64*);
 void            syscall();
+void            getprocstats(struct sysinfo *);
+void            cpu_tick_busy(void);
+void            cpu_tick_idle(void);
+void            syscallstatsinit(void);
+void            getsyscallstats(struct sysinfo *);
 
 // trap.c
 extern uint     ticks;
