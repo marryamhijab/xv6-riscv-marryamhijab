@@ -111,7 +111,7 @@ main(int argc, char *argv[])
 
   freeblock = nmeta; // the first free block that we can allocate
 
-  for (i = 0; i < FSSIZE; i++)
+  for (i = 0; i < DISK_SIZE; i++)
     wsect(i, zeroes);
 
   memset(buf, 0, sizeof(buf));

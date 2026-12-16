@@ -46,6 +46,7 @@ consputc(int c)
 
 struct {
   struct spinlock lock;
+  struct sleeplock readlock;
 
   // input circular buffer
 #define INPUT_BUF_SIZE 128
@@ -92,6 +93,7 @@ consoleread(int user_dst, uint64 dst, int n)
   char cbuf;
 
   target = n;
+  acquiresleep(&cons.readlock);
   acquire(&cons.lock);
   while (n > 0) {
     // wait until interrupt handler has put some
@@ -99,6 +101,7 @@ consoleread(int user_dst, uint64 dst, int n)
     while (cons.r == cons.w) {
       if (killed(myproc())) {
         release(&cons.lock);
+        releasesleep(&cons.readlock);
         return -1;
       }
       sleep_prepare(&cons.r);
@@ -120,12 +123,16 @@ consoleread(int user_dst, uint64 dst, int n)
 
     // copy the input byte to the user-space buffer.
     cbuf = c;
-    if (either_copyout(user_dst, dst, &cbuf, 1) == -1)
-      break;
+    release(&cons.lock);
+    if (either_copyout(user_dst, dst, &cbuf, 1) == -1) {
+      releasesleep(&cons.readlock);
+      return target - n;
+    }
 
     dst++;
     --n;
 
+    acquire(&cons.lock);
     if (c == '\n') {
       // a whole line has arrived, return to
       // the user-level read().
@@ -133,6 +140,7 @@ consoleread(int user_dst, uint64 dst, int n)
     }
   }
   release(&cons.lock);
+  releasesleep(&cons.readlock);
 
   return target - n;
 }
@@ -193,6 +201,7 @@ void
 consoleinit(void)
 {
   initlock(&cons.lock, "cons");
+  initsleeplock(&cons.readlock, "cons read");
 
   uartinit();
 

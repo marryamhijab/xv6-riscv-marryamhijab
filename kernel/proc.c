@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "sysinfo.h"
+#include "page.h"
 
 struct cpu cpus[NCPU];
 
@@ -27,11 +28,141 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 struct spinlock procstats_lock;
+struct spinlock scheduler_lock;
+struct scheduler_config scheduler_config;
+static struct spinlock scheduler_stats_lock;
+static struct sched_aggregate scheduler_aggregates[SCHED_ALGORITHM_COUNT];
+static uint64 scheduler_stats_epochs[SCHED_ALGORITHM_COUNT];
 static uint64 total_processes;
 static uint64 completed_processes;
 static uint64 cpu_busy_ticks;
 static uint64 cpu_idle_ticks;
 static uint64 context_switches;
+static uint64 next_ready_sequence;
+
+static uint64
+sched_sat_add(uint64 a, uint64 b)
+{
+  if (b > ~0ULL - a)
+    return ~0ULL;
+  return a + b;
+}
+
+static uint64
+sched_average(uint64 total, uint64 count)
+{
+  return count == 0 ? 0 : total / count;
+}
+
+// Reset policy metadata while p->lock is held. In particular, keep completed
+// metrics intact while a process is a zombie; freeproc() calls this on reap.
+static void
+resetschedproc(struct proc *p)
+{
+  p->priority = SCHED_DEFAULT_PRIORITY;
+  p->next_child_priority = -1;
+  memset(&p->sched_stats, 0, sizeof(p->sched_stats));
+}
+
+// scheduler_lock and p->lock must be held, in that order.
+static void
+markrunnable(struct proc *p)
+{
+  uint64 now = r_time();
+
+  if (!holding(&scheduler_lock) || !holding(&p->lock))
+    panic("markrunnable locks");
+  if (next_ready_sequence == ~0ULL)
+    panic("ready sequence overflow");
+
+  p->sched_stats.ready_sequence = ++next_ready_sequence;
+  p->sched_stats.ready_since = now;
+  if (!p->sched_stats.arrival_set) {
+    p->sched_stats.arrival_time = now;
+    p->sched_stats.arrival_set = 1;
+  }
+  p->state = RUNNABLE;
+}
+
+// Called from a timer trap with interrupts disabled.
+int
+sched_quantum_expired(void)
+{
+  struct cpu *c = mycpu();
+  uint64 quantum_ticks;
+  int expired = 0;
+
+  acquire(&scheduler_lock);
+  // FCFS skips timer yields; RR and Priority use the configured quantum.
+  if (scheduler_config.algorithm == SCHED_ALG_RR ||
+      scheduler_config.algorithm == SCHED_ALG_PRIORITY) {
+    quantum_ticks =
+        scheduler_config.time_quantum / SCHED_TIMER_INTERVAL;
+    if (scheduler_config.time_quantum % SCHED_TIMER_INTERVAL)
+      quantum_ticks++;
+    if (quantum_ticks == 0)
+      quantum_ticks = 1;
+    expired = c->timer_interrupts - c->sched_quantum_start >= quantum_ticks;
+  }
+  release(&scheduler_lock);
+  return expired;
+}
+
+int
+sched_get_algorithm(void)
+{
+  int algorithm;
+
+  acquire(&scheduler_lock);
+  algorithm = scheduler_config.algorithm;
+  release(&scheduler_lock);
+  return algorithm;
+}
+
+int
+sched_set_algorithm(int algorithm)
+{
+  if (algorithm != SCHED_ALG_RR && algorithm != SCHED_ALG_FCFS &&
+      algorithm != SCHED_ALG_PRIORITY)
+    return -1;
+
+  acquire(&scheduler_lock);
+  scheduler_config.algorithm = algorithm;
+  release(&scheduler_lock);
+  return 0;
+}
+
+int
+sched_set_self_priority(int priority)
+{
+  struct proc *p = myproc();
+
+  if (p == 0 || priority < SCHED_MIN_PRIORITY ||
+      priority > SCHED_MAX_PRIORITY)
+    return -1;
+
+  acquire(&scheduler_lock);
+  acquire(&p->lock);
+  p->priority = priority;
+  release(&p->lock);
+  release(&scheduler_lock);
+  return 0;
+}
+
+int
+sched_set_next_child_priority(int priority)
+{
+  struct proc *p = myproc();
+
+  if (p == 0 || priority < SCHED_MIN_PRIORITY ||
+      priority > SCHED_MAX_PRIORITY)
+    return -1;
+
+  acquire(&p->lock);
+  p->next_child_priority = priority;
+  release(&p->lock);
+  return 0;
+}
 
 void
 cpu_tick_busy(void)
@@ -71,10 +202,27 @@ procinit(void)
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
   initlock(&procstats_lock, "procstats");
+  initlock(&scheduler_lock, "scheduler");
+  initlock(&scheduler_stats_lock, "scheduler_stats");
+
+  // All supported policies use the ready-sequence process-table scan.
+  scheduler_config.algorithm = SCHED_ALG_RR;
+  scheduler_config.time_quantum = SCHED_DEFAULT_TIME_QUANTUM;
+  next_ready_sequence = 0;
+  memset(scheduler_aggregates, 0, sizeof(scheduler_aggregates));
+  memset(scheduler_stats_epochs, 0, sizeof(scheduler_stats_epochs));
+
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
+    acquire(&p->lock);
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
+    resetschedproc(p);
+    release(&p->lock);
+  }
+  for (int i = 0; i < NCPU; i++) {
+    cpus[i].timer_interrupts = 0;
+    cpus[i].sched_quantum_start = 0;
   }
 }
 
@@ -205,6 +353,8 @@ allocproc(void)
   return 0;
 
 found:
+  page_remove_process(p->pid);
+  resetschedproc(p);
   p->pid = allocpid();
   p->state = USED;
 
@@ -238,6 +388,7 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  page_remove_process(p->pid);
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
@@ -250,6 +401,7 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  resetschedproc(p);
   p->state = UNUSED;
 }
 
@@ -310,12 +462,15 @@ userinit(void)
 
   p->cwd = namei("/");
 
-  p->state = RUNNABLE;
+  release(&p->lock);
+  acquire(&scheduler_lock);
+  acquire(&p->lock);
+  markrunnable(p);
   acquire(&procstats_lock);
   total_processes++;
   release(&procstats_lock);
-
   release(&p->lock);
+  release(&scheduler_lock);
 }
 
 // Grow or shrink user memory by n bytes.
@@ -335,6 +490,8 @@ growproc(int n)
       return -1;
     }
   } else if (n < 0) {
+    uint64 shrink_start = PGROUNDUP(sz + n);
+    page_remove_range(p->pid, shrink_start, sz);
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
@@ -346,25 +503,42 @@ growproc(int n)
 int
 kfork(void)
 {
-  int i, pid;
+  int i, pid, priority;
   struct proc *np;
   struct proc *p = myproc();
+
+  acquire(&p->lock);
+  priority = p->priority;
+  if (p->next_child_priority >= SCHED_MIN_PRIORITY) {
+    priority = p->next_child_priority;
+    p->next_child_priority = -1;
+  }
+  release(&p->lock);
 
   // Allocate process.
   if ((np = allocproc()) == 0) {
     return -1;
   }
 
+  // Keep the process reserved in USED state, but don't hold its lock
+  // while copying memory, which may fault in swapped pages or block.
+  release(&np->lock);
+
   // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  if (uvmcopy(p->pagetable, np->pagetable, p->sz,
+              p->pid, np->pid) < 0) {
+    acquire(&np->lock);
     freeproc(np);
     release(&np->lock);
     return -1;
   }
+
+  acquire(&np->lock);
   np->sz = p->sz;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
+  np->priority = priority;
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
@@ -385,12 +559,14 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
+  acquire(&scheduler_lock);
   acquire(&np->lock);
-  np->state = RUNNABLE;
+  markrunnable(np);
   acquire(&procstats_lock);
   total_processes++;
   release(&procstats_lock);
   release(&np->lock);
+  release(&scheduler_lock);
 
   return pid;
 }
@@ -446,11 +622,14 @@ kexit(int status)
   acquire(&p->lock);
 
   p->xstate = status;
+  p->sched_stats.completion_time = r_time();
+  if (p->sched_stats.arrival_set)
+    p->sched_stats.turnaround_time =
+        p->sched_stats.completion_time - p->sched_stats.arrival_time;
   p->state = ZOMBIE;
   acquire(&procstats_lock);
   completed_processes++;
   release(&procstats_lock);
-
   release(&wait_lock);
 
   // Jump into the scheduler, never to return.
@@ -458,18 +637,20 @@ kexit(int status)
   panic("zombie exit");
 }
 
-// Wait for a child process to exit and return its pid.
-// Return -1 if this process has no children.
-int
-kwait(uint64 addr)
+// Wait for a child to exit, optionally copying its scheduling metrics before
+// the zombie slot is released.
+static int
+kwait_internal(uint64 addr, uint64 metrics_addr)
 {
   struct proc *pp;
-  int havekids, pid;
+  int havekids, pid, xstate;
+  struct sched_metrics metrics;
   struct proc *p = myproc();
 
   acquire(&wait_lock);
 
   for (;;) {
+rescan:
     // Scan through table looking for exited children.
     havekids = 0;
     for (pp = proc; pp < &proc[NPROC]; pp++) {
@@ -479,14 +660,45 @@ kwait(uint64 addr)
 
         havekids = 1;
         if (pp->state == ZOMBIE) {
-          // Found one.
+          // Snapshot everything needed before dropping the locks. The
+          // destination may be swapped out, so copyout may block.
           pid = pp->pid;
+          xstate = pp->xstate;
+          if (metrics_addr != 0) {
+            metrics.arrival_time = pp->sched_stats.arrival_time;
+            metrics.first_execution_time =
+                pp->sched_stats.first_execution_time;
+            metrics.completion_time = pp->sched_stats.completion_time;
+            metrics.cpu_execution_time =
+                pp->sched_stats.cpu_execution_time;
+            metrics.waiting_time = pp->sched_stats.waiting_time;
+            metrics.response_time = pp->sched_stats.response_time;
+            metrics.turnaround_time = pp->sched_stats.turnaround_time;
+            metrics.context_switch_count =
+                pp->sched_stats.context_switch_count;
+          }
+
+          release(&pp->lock);
+          release(&wait_lock);
+
           if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
-                      sizeof(pp->xstate)) < 0) {
-            release(&pp->lock);
-            release(&wait_lock);
+              copyout(p->pagetable, p->sz, addr, (char *)&xstate,
+                      sizeof(xstate)) < 0)
             return -1;
+          if (metrics_addr != 0 &&
+              copyout(p->pagetable, p->sz, metrics_addr,
+                      (char *)&metrics, sizeof(metrics)) < 0)
+            return -1;
+
+          // Reacquire and validate before reaping. The process-table slot
+          // remains allocated while unlocked, and validation protects
+          // against a changed parent or a concurrently reaped child.
+          acquire(&wait_lock);
+          acquire(&pp->lock);
+          if (pp->pid != pid || pp->parent != p ||
+              pp->state != ZOMBIE) {
+            release(&pp->lock);
+            goto rescan;
           }
           pp->parent = 0;
           freeproc(pp);
@@ -512,6 +724,71 @@ kwait(uint64 addr)
   }
 }
 
+// Wait for a child process to exit and return its pid.
+// Return -1 if this process has no children.
+int
+kwait(uint64 addr)
+{
+  return kwait_internal(addr, 0);
+}
+
+int
+kschedwait(uint64 status_addr, uint64 metrics_addr)
+{
+  if (metrics_addr == 0)
+    return -1;
+  return kwait_internal(status_addr, metrics_addr);
+}
+
+// Retrieve a stable aggregate snapshot or start a new accounting epoch for
+// one policy. Reset is serialized with first dispatches.
+int
+kschedstats(int operation, int algorithm, uint64 stats_addr)
+{
+  struct sched_aggregate stats;
+  struct proc *p;
+
+  if (algorithm < SCHED_ALG_RR || algorithm >= SCHED_ALGORITHM_COUNT)
+    return -1;
+
+  if (operation == SCHEDSTATS_RESET) {
+    acquire(&scheduler_lock);
+    acquire(&scheduler_stats_lock);
+    if (scheduler_stats_epochs[algorithm] == ~0ULL) {
+      release(&scheduler_stats_lock);
+      release(&scheduler_lock);
+      return -1;
+    }
+    memset(&scheduler_aggregates[algorithm], 0,
+           sizeof(scheduler_aggregates[algorithm]));
+    scheduler_stats_epochs[algorithm]++;
+    release(&scheduler_stats_lock);
+    release(&scheduler_lock);
+    return 0;
+  }
+
+  if (operation != SCHEDSTATS_GET || stats_addr == 0)
+    return -1;
+
+  acquire(&scheduler_stats_lock);
+  stats = scheduler_aggregates[algorithm];
+  release(&scheduler_stats_lock);
+
+  stats.average_waiting_time =
+      sched_average(stats.total_waiting_time, stats.completed_processes);
+  stats.average_turnaround_time =
+      sched_average(stats.total_turnaround_time, stats.completed_processes);
+  stats.average_response_time =
+      sched_average(stats.total_response_time, stats.completed_processes);
+
+  p = myproc();
+  if (p == 0 ||
+      copyout(p->pagetable, p->sz, stats_addr, (char *)&stats,
+              sizeof(stats)) < 0)
+    return -1;
+  return 0;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -522,8 +799,10 @@ kwait(uint64 addr)
 void
 scheduler(void)
 {
-  struct proc *p;
+  struct proc *p, *selected;
   struct cpu *c = mycpu();
+  uint64 oldest_sequence, now, waiting;
+  int algorithm, selected_pid, selected_priority;
 
   c->proc = 0;
   for (;;) {
@@ -535,32 +814,95 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
+    acquire(&scheduler_lock);
+    algorithm = scheduler_config.algorithm;
+    selected = 0;
+    oldest_sequence = ~0ULL;
+    selected_pid = 0;
+    selected_priority = SCHED_MIN_PRIORITY;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        __atomic_fetch_add(&context_switches, 1, __ATOMIC_RELAXED);
-        swtch(&c->context, &p->context);
+        int better = selected == 0;
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+        if (!better && algorithm == SCHED_ALG_PRIORITY &&
+            p->priority != selected_priority)
+          better = p->priority > selected_priority;
+        else if (!better &&
+                 p->sched_stats.ready_sequence != oldest_sequence)
+          better = p->sched_stats.ready_sequence < oldest_sequence;
+        else if (!better)
+          better = p->pid < selected_pid;
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+        if (better) {
+          selected = p;
+          oldest_sequence = p->sched_stats.ready_sequence;
+          selected_pid = p->pid;
+          selected_priority = p->priority;
+        }
       }
       release(&p->lock);
     }
-    if (found == 0) {
+
+    if (selected == 0) {
+      release(&scheduler_lock);
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
+      continue;
     }
+
+    // scheduler_lock serializes selection; all transitions into RUNNABLE use
+    // it too, so the selected process remains eligible until it is claimed.
+    p = selected;
+    acquire(&p->lock);
+    if (p->state != RUNNABLE ||
+        p->sched_stats.ready_sequence != oldest_sequence ||
+        (algorithm == SCHED_ALG_PRIORITY &&
+         p->priority != selected_priority)) {
+      release(&p->lock);
+      release(&scheduler_lock);
+      continue;
+    }
+
+    now = r_time();
+    if (!p->sched_stats.arrival_set)
+      panic("scheduler: missing arrival");
+    if (!p->sched_stats.aggregate_tracked) {
+      acquire(&scheduler_stats_lock);
+      p->sched_stats.aggregate_algorithm = algorithm;
+      p->sched_stats.aggregate_epoch = scheduler_stats_epochs[algorithm];
+      p->sched_stats.aggregate_tracked = 1;
+      scheduler_aggregates[algorithm].total_processes =
+          sched_sat_add(scheduler_aggregates[algorithm].total_processes, 1);
+      release(&scheduler_stats_lock);
+    }
+    waiting = now - p->sched_stats.ready_since;
+    p->sched_stats.waiting_time += waiting;
+    if (!p->sched_stats.started) {
+      p->sched_stats.first_execution_time = now;
+      p->sched_stats.response_time =
+          now - p->sched_stats.arrival_time;
+      p->sched_stats.started = 1;
+    }
+    p->sched_stats.run_started = now;
+
+    // One timer interval is the RR quantum. Runtime is measured separately.
+    c->sched_quantum_start = c->timer_interrupts;
+    p->state = RUNNING;
+    c->proc = p;
+    __atomic_fetch_add(&context_switches, 1, __ATOMIC_RELAXED);
+    release(&scheduler_lock);
+
+    // Switch to chosen process while holding p->lock. The process releases
+    // and reacquires the lock as it leaves and returns to the scheduler.
+    swtch(&c->context, &p->context);
+
+    // Don't re-enable interrupts on release.
+    mycpu()->intena = 0;
+
+    // Process is done running for now and still holds p->lock.
+    c->proc = 0;
+    release(&p->lock);
   }
 }
 
@@ -586,6 +928,38 @@ sched(void)
   if (intr_get())
     panic("sched interruptible");
 
+  uint64 now = r_time();
+  uint64 cpu_time = now - p->sched_stats.run_started;
+  p->sched_stats.cpu_execution_time += cpu_time;
+  // Start runnable waiting at the scheduler handoff, not inside yield().
+  if (p->state == RUNNABLE)
+    p->sched_stats.ready_since = now;
+  p->sched_stats.context_switch_count++;
+
+  acquire(&scheduler_stats_lock);
+  if (p->state == ZOMBIE && p->sched_stats.aggregate_tracked &&
+      p->sched_stats.aggregate_algorithm >= SCHED_ALG_RR &&
+      p->sched_stats.aggregate_algorithm < SCHED_ALGORITHM_COUNT &&
+      p->sched_stats.aggregate_epoch ==
+          scheduler_stats_epochs[p->sched_stats.aggregate_algorithm]) {
+    struct sched_aggregate *stats =
+        &scheduler_aggregates[p->sched_stats.aggregate_algorithm];
+
+    stats->completed_processes =
+        sched_sat_add(stats->completed_processes, 1);
+    stats->total_waiting_time =
+        sched_sat_add(stats->total_waiting_time, p->sched_stats.waiting_time);
+    stats->total_turnaround_time = sched_sat_add(
+        stats->total_turnaround_time, p->sched_stats.turnaround_time);
+    stats->total_response_time =
+        sched_sat_add(stats->total_response_time, p->sched_stats.response_time);
+    stats->total_cpu_execution_time = sched_sat_add(
+        stats->total_cpu_execution_time, p->sched_stats.cpu_execution_time);
+    stats->total_context_switches = sched_sat_add(
+        stats->total_context_switches, p->sched_stats.context_switch_count);
+  }
+  release(&scheduler_stats_lock);
+
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);
   mycpu()->intena = intena;
@@ -596,8 +970,11 @@ void
 yield(void)
 {
   struct proc *p = myproc();
+
+  acquire(&scheduler_lock);
   acquire(&p->lock);
-  p->state = RUNNABLE;
+  markrunnable(p);
+  release(&scheduler_lock);
   sched();
   release(&p->lock);
 }
@@ -672,6 +1049,7 @@ wakeup(void *chan)
 {
   struct proc *p;
 
+  acquire(&scheduler_lock);
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->chan == chan) {
@@ -682,11 +1060,12 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
-        p->state = RUNNABLE;
+        markrunnable(p);
       }
     }
     release(&p->lock);
   }
+  release(&scheduler_lock);
 }
 
 // Kill the process with the given pid.
@@ -700,19 +1079,22 @@ kkill(int pid)
   if (pid == 0)
     return -1;
 
+  acquire(&scheduler_lock);
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
-        p->state = RUNNABLE;
+        markrunnable(p);
       }
       release(&p->lock);
+      release(&scheduler_lock);
       return 0;
     }
     release(&p->lock);
   }
+  release(&scheduler_lock);
   return -1;
 }
 

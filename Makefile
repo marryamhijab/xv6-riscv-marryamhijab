@@ -28,7 +28,9 @@ OBJS = \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
-  $K/virtio_disk.o
+  $K/virtio_disk.o \
+  $K/swap.o \
+  $K/page.o
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
 # perhaps in /opt/riscv/bin
@@ -152,6 +154,13 @@ UPROGS=\
 	$U/_sync\
 	$U/_sysinfo\
 	$U/_sysstat\
+	$U/_schedctl\
+	$U/_schedbench\
+	$U/_schedcompare\
+	$U/_pagectl\
+	$U/_pageselect\
+	$U/_pagetest\
+	$U/_pagecompare
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

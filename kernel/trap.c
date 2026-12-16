@@ -72,6 +72,10 @@ usertrap(void)
              vmfault(p->pagetable, p->sz, r_stval(),
                      (r_scause() == 13) ? 1 : 0) != 0) {
     // page fault on lazily-allocated page
+  } else if (r_scause() == 12) {
+    // Instruction page faults cannot become lazy heap allocations.
+    printk("usertrap(): instruction page fault pid=%d\n", p->pid);
+    setkilled(p);
   } else {
     printk("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printk("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
@@ -82,7 +86,7 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (which_dev == 2 && sched_quantum_expired())
     yield();
 
   prepare_return();
@@ -154,7 +158,7 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0 && sched_quantum_expired())
     yield();
 
   // the yield() may have caused some traps to occur,
@@ -166,6 +170,8 @@ kerneltrap()
 void
 clockintr()
 {
+  mycpu()->timer_interrupts++;
+
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
@@ -178,10 +184,9 @@ clockintr()
   else
     cpu_tick_idle();
 
-  // ask for the next timer interrupt. this also clears
-  // the interrupt request. 1000000 is about a tenth
-  // of a second.
-  w_stimecmp(r_time() + 1000000);
+  // Ask for the next timer interrupt. The timer interval is independent of
+  // the process's accumulated CPU execution time.
+  w_stimecmp(r_time() + SCHED_TIMER_INTERVAL);
 }
 
 // check if it's an external interrupt or software interrupt,

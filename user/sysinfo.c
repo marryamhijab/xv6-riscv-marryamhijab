@@ -9,6 +9,10 @@ static char *syscall_names[] = {
   [13] = "pause", [14] = "uptime", [15] = "open", [16] = "write",
   [17] = "mknod", [18] = "unlink", [19] = "link", [20] = "mkdir",
   [21] = "close", [22] = "sync", [23] = "sysinfo",
+  [24] = "schedctl",
+  [25] = "schedwait",
+  [26] = "schedstats",
+  [27] = "pagectl",
 };
 
 int

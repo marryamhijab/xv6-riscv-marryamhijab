@@ -212,7 +212,7 @@ alloc3_desc(int *idx)
   return 0;
 }
 
-void
+int
 virtio_disk_rw(struct buf *b, int write)
 {
   uint64 sector = b->blockno * (BSIZE / 512);
@@ -295,6 +295,7 @@ virtio_disk_rw(struct buf *b, int write)
   free_chain(idx[0]);
 
   release(&disk.vdisk_lock);
+  return b->error;
 }
 
 void
@@ -319,10 +320,8 @@ virtio_disk_intr()
     io_fence();
     int id = disk.used->ring[disk.used_idx % NUM].id;
 
-    if (disk.info[id].status != 0)
-      panic("virtio_disk_intr status");
-
     struct buf *b = disk.info[id].b;
+    b->error = disk.info[id].status == 0 ? 0 : -1;
     b->disk = 0; // disk is done with buf
     wakeup(b);
 

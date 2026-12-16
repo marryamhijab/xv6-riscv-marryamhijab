@@ -79,31 +79,55 @@ pipewrite(struct pipe *pi, uint64 addr, int n)
   int i = 0;
   struct proc *pr = myproc();
 
-  acquire(&pi->lock);
   while (i < n) {
+    char ch;
+
+    acquire(&pi->lock);
     if (pi->readopen == 0 || killed(pr)) {
       release(&pi->lock);
       return -1;
     }
-    if (pi->nwrite == pi->nread + PIPESIZE) { //DOC: pipewrite-full
+
+    while (pi->nwrite == pi->nread + PIPESIZE) { //DOC: pipewrite-full
       wakeup(&pi->nread);
       sleep_prepare(&pi->nwrite);
       release(&pi->lock);
       sleep();
       acquire(&pi->lock);
-    } else {
-      char ch;
-      if (copyin(pr->pagetable, pr->sz, &ch, addr + i, 1) == -1) {
-        if (i == 0)
-          i = -1;
-        break;
+      if (pi->readopen == 0 || killed(pr)) {
+        release(&pi->lock);
+        return -1;
       }
-      pi->data[pi->nwrite++ % PIPESIZE] = ch;
-      i++;
     }
+    release(&pi->lock);
+
+    if (copyin(pr->pagetable, pr->sz, &ch, addr + i, 1) == -1) {
+      if (i == 0)
+        i = -1;
+      break;
+    }
+
+    acquire(&pi->lock);
+    if (pi->readopen == 0 || killed(pr)) {
+      release(&pi->lock);
+      return -1;
+    }
+    while (pi->nwrite == pi->nread + PIPESIZE) {
+      wakeup(&pi->nread);
+      sleep_prepare(&pi->nwrite);
+      release(&pi->lock);
+      sleep();
+      acquire(&pi->lock);
+      if (pi->readopen == 0 || killed(pr)) {
+        release(&pi->lock);
+        return -1;
+      }
+    }
+    pi->data[pi->nwrite++ % PIPESIZE] = ch;
+    i++;
+    wakeup(&pi->nread);
+    release(&pi->lock);
   }
-  wakeup(&pi->nread);
-  release(&pi->lock);
 
   return i;
 }
@@ -129,13 +153,22 @@ piperead(struct pipe *pi, uint64 addr, int n)
   for (i = 0; i < n; i++) { //DOC: piperead-copy
     if (pi->nread == pi->nwrite)
       break;
+
     ch = pi->data[pi->nread % PIPESIZE];
+    pi->nread++;
+    wakeup(&pi->nwrite); // Wake writers as soon as space is reserved.
+    release(&pi->lock);
+
+    // The byte is consumed before copyout so another reader cannot take it.
+    // If copyout fails, this byte remains consumed, as the reservation
+    // cannot safely be rolled back in the presence of concurrent readers.
     if (copyout(pr->pagetable, pr->sz, addr + i, &ch, 1) == -1) {
       if (i == 0)
         i = -1;
-      break;
+      return i;
     }
-    pi->nread++;
+
+    acquire(&pi->lock);
   }
   wakeup(&pi->nwrite); //DOC: piperead-wakeup
   release(&pi->lock);

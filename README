@@ -63,3 +63,85 @@ MODULES ADDED FOR EXTENSION:
 8. Syscall Statistics: shows how many times each system call has been used
 9. Process Killer: terminates processes by name instead of PID
 10. CPU Usage: tracks CPU time used by each process and shows it in ps
+
+MODULE 2: SCHEDULING ALGORITHM COMPARISON
+
+This module compares three kernel scheduling policies using finite, repeatable
+CPU-bound workloads:
+
+- Round Robin (RR): runnable processes are selected in ready-queue order and
+  receive a time slice of one local timer interval.
+- First Come First Served (FCFS): the oldest runnable process is selected.
+  Timer interrupts continue, but do not preempt a running process; blocking,
+  exit, and voluntary yield still release the CPU.
+- Priority: the highest-priority runnable process is selected. Priorities
+  range from 0 (lowest) to 3 (highest); equal priorities rotate in ready-queue
+  order using the same timer interval as RR.
+
+The scheduler preserves xv6 process states and context switching. The
+comparison collects per-process arrival, first-dispatch, completion, CPU,
+ready-queue waiting, response, turnaround, and switch-out metrics, plus
+per-policy aggregate counts and averages. Times are displayed in raw RISC-V
+`time` counter units, not milliseconds or xv6 logical ticks.
+
+Build and run from the repository root with the installed RISC-V toolchain and
+QEMU:
+
+    make
+    make qemu CPUS=1
+
+At the xv6 shell, run:
+
+    schedcompare
+    schedcompare small
+    schedcompare arrivals 2
+    schedctl get
+    sysstat
+
+`schedcompare` with no arguments compares every workload once. The available
+workloads are `small`, `durations`, `arrivals`, `cpu`, and `priority`; use
+`schedcompare [scenario|all] [trials]` to select a workload and repeat it
+(1-5 trials). `schedcompare [trials]` repeats every workload. Each trial runs
+the same job definitions under RR, FCFS, and Priority, then prints collected
+values in a metric-by-policy table and reports best timing metrics separately.
+Context-switch counts are reported independently; no combined winner is
+calculated. `schedctl [get|rr|fcfs|priority]` displays or changes the active
+policy outside a comparison.
+
+Example output shape (values below are placeholders, not measured results):
+
+    Comparison: scenario=small trial=1
+    Timing values use RISC-V time-counter units.
+    Metric | Round Robin | FCFS | Priority
+    Completed Processes | <count> | <count> | <count>
+    Average Waiting Time | <value> | <value> | <value>
+    Average Turnaround Time | <value> | <value> | <value>
+    Average Response Time | <value> | <value> | <value>
+    Total CPU Execution Time | <value> | <value> | <value>
+    Context Switches | <count> | <count> | <count>
+
+Known limitations:
+
+- The timer interval is 1,000,000 RISC-V `time` counter units; the platform
+  timebase determines its duration in seconds.
+- FCFS is non-preemptive on each CPU for CPU-bound processes. On multiple
+  CPUs, processes execute concurrently, so ready order controls dispatch
+  order, not completion order.
+- Priority scheduling is quantum-preemptive, not immediate-preemptive.
+  There is no priority aging, so lower-priority work can starve.
+- Benchmark workers receive their configured priority as part of `fork()`,
+  before becoming runnable; the parent's own priority is not temporarily
+  changed.
+- `schedcompare` expects an otherwise idle shell and checks process activity
+  before each run. This is a snapshot, not an admission lock; unrelated
+  activity can affect results. Single-CPU runs are easiest to compare
+  consistently.
+- Kernel, shell, and comparison-command work can influence elapsed scheduling
+  metrics even though only benchmark workers are included in the reported
+  workload aggregates.
+
+The focused scheduler tests can be run from the xv6 shell with
+`usertests schedmetrics`, `usertests schedaggregates`,
+`usertests schedworkloads`, and, with `CPUS=1`, `usertests fcfsorder` or
+`usertests priorityorder`. Run `usertests -q` for the non-slow regression
+suite.

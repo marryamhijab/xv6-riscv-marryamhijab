@@ -27,6 +27,13 @@ int uptime(void);
 int sync(void);
 struct sysinfo;
 int sysinfo(struct sysinfo *);
+int schedctl(int operation, int value);
+struct sched_metrics;
+int schedwait(int *status, struct sched_metrics *metrics);
+struct sched_aggregate;
+int schedstats(int operation, int algorithm, struct sched_aggregate *stats);
+struct pagestats;
+int pagectl(int operation, int policy, struct pagestats *stats);
 
 // ulib.c
 int stat(const char *, struct stat *);

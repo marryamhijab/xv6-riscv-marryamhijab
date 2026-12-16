@@ -7,6 +7,9 @@
 #include "kernel/syscall.h"
 #include "kernel/memlayout.h"
 #include "kernel/riscv.h"
+#include "kernel/sysinfo.h"
+#include "kernel/sched.h"
+#include "schedwork.h"
 
 //
 // Tests xv6 system calls.  usertests without arguments runs them all
@@ -905,6 +908,983 @@ preempt(char *s)
   wait(0);
   wait(0);
   wait(0);
+}
+
+static void
+rrbusy(int ticks)
+{
+  int end = uptime() + ticks;
+
+  while (uptime() < end) {
+    volatile uint64 work = 0;
+    for (int i = 0; i < 1000; i++)
+      work += i;
+    (void)work;
+  }
+}
+
+static int
+valid_sched_metrics(struct sched_metrics *metrics, uint64 min_switches)
+{
+  return metrics->first_execution_time >= metrics->arrival_time &&
+         metrics->completion_time >= metrics->first_execution_time &&
+         metrics->response_time ==
+             metrics->first_execution_time - metrics->arrival_time &&
+         metrics->turnaround_time ==
+             metrics->completion_time - metrics->arrival_time &&
+         metrics->cpu_execution_time > 0 &&
+         metrics->waiting_time <= metrics->turnaround_time &&
+         metrics->context_switch_count >= min_switches;
+}
+
+static void
+schedmetricsfail(char *s, int previous_algorithm, char *reason)
+{
+  if (previous_algorithm >= 0 &&
+      schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    printf("%s: failed to restore scheduling policy\n", s);
+  printf("%s: %s\n", s, reason);
+  exit(1);
+}
+
+void
+schedmetrics(char *s)
+{
+  struct sched_metrics work_metrics, sleep_metrics;
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+  int status, pid;
+
+  if (previous_algorithm < 0)
+    schedmetricsfail(s, -1, "could not read scheduling policy");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_RR) < 0)
+    schedmetricsfail(s, previous_algorithm, "could not select RR");
+  if (schedwait(0, 0) >= 0)
+    schedmetricsfail(s, previous_algorithm, "accepted a null metrics pointer");
+
+  pid = fork();
+  if (pid < 0)
+    schedmetricsfail(s, previous_algorithm, "workload fork failed");
+  if (pid == 0) {
+    rrbusy(2);
+    exit(7);
+  }
+  if (schedwait(&status, &work_metrics) != pid || status != 7)
+    schedmetricsfail(s, previous_algorithm, "workload reap failed");
+  if (!valid_sched_metrics(&work_metrics, 1))
+    schedmetricsfail(s, previous_algorithm, "workload metrics are inconsistent");
+
+  pid = fork();
+  if (pid < 0)
+    schedmetricsfail(s, previous_algorithm, "sleeper fork failed");
+  if (pid == 0) {
+    if (pause(4) < 0)
+      exit(1);
+    rrbusy(1);
+    exit(0);
+  }
+  if (schedwait(0, &sleep_metrics) != pid)
+    schedmetricsfail(s, previous_algorithm, "sleeping child reap failed");
+  if (!valid_sched_metrics(&sleep_metrics, 2) ||
+      sleep_metrics.arrival_time < work_metrics.completion_time ||
+      sleep_metrics.turnaround_time <=
+          sleep_metrics.cpu_execution_time + sleep_metrics.waiting_time)
+    schedmetricsfail(s, previous_algorithm,
+                     "sleep time was included in waiting time");
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    schedmetricsfail(s, previous_algorithm, "could not restore scheduling policy");
+}
+
+static int
+empty_sched_aggregate(struct sched_aggregate *stats)
+{
+  return stats->total_processes == 0 && stats->completed_processes == 0 &&
+         stats->total_waiting_time == 0 &&
+         stats->total_turnaround_time == 0 &&
+         stats->total_response_time == 0 &&
+         stats->total_cpu_execution_time == 0 &&
+         stats->total_context_switches == 0 &&
+         stats->average_waiting_time == 0 &&
+         stats->average_turnaround_time == 0 &&
+         stats->average_response_time == 0;
+}
+
+static int
+valid_sched_aggregate(struct sched_aggregate *stats)
+{
+  return stats->completed_processes <= stats->total_processes &&
+         stats->average_waiting_time ==
+             (stats->completed_processes == 0
+                  ? 0
+                  : stats->total_waiting_time / stats->completed_processes) &&
+         stats->average_turnaround_time ==
+             (stats->completed_processes == 0
+                  ? 0
+                  : stats->total_turnaround_time /
+                        stats->completed_processes) &&
+         stats->average_response_time ==
+             (stats->completed_processes == 0
+                  ? 0
+                  : stats->total_response_time /
+                        stats->completed_processes);
+}
+
+static int
+same_sched_aggregate(struct sched_aggregate *a, struct sched_aggregate *b)
+{
+  return a->total_processes == b->total_processes &&
+         a->completed_processes == b->completed_processes &&
+         a->total_waiting_time == b->total_waiting_time &&
+         a->total_turnaround_time == b->total_turnaround_time &&
+         a->total_response_time == b->total_response_time &&
+         a->total_cpu_execution_time == b->total_cpu_execution_time &&
+         a->total_context_switches == b->total_context_switches &&
+         a->average_waiting_time == b->average_waiting_time &&
+         a->average_turnaround_time == b->average_turnaround_time &&
+         a->average_response_time == b->average_response_time;
+}
+
+static void
+schedaggregatefail(char *s, int previous_algorithm, char *reason)
+{
+  if (previous_algorithm >= 0 &&
+      schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    printf("%s: failed to restore scheduling policy\n", s);
+  printf("%s: %s\n", s, reason);
+  exit(1);
+}
+
+static void
+schedaggregatereader(void)
+{
+  struct sched_aggregate stats;
+
+  for (int i = 0; i < 64; i++) {
+    if (schedstats(SCHEDSTATS_GET, SCHED_ALG_PRIORITY, &stats) < 0 ||
+        !valid_sched_aggregate(&stats))
+      exit(1);
+  }
+  exit(0);
+}
+
+void
+schedaggregates(char *s)
+{
+  struct sched_aggregate rr_stats, saved_rr_stats, fcfs_stats, priority_stats;
+  struct sched_metrics metrics[2];
+  uint64 waiting = 0, turnaround = 0, response = 0, cpu = 0, switches = 0;
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+  int pids[2], concurrent_pids[3], reaped[3], statuses[3], pid;
+
+  if (previous_algorithm < 0)
+    schedaggregatefail(s, -1, "could not read scheduling policy");
+
+  if (schedstats(SCHEDSTATS_GET, SCHED_ALG_RR, 0) >= 0 ||
+      schedstats(SCHEDSTATS_GET, SCHED_ALG_RR, &rr_stats) < 0 ||
+      !valid_sched_aggregate(&rr_stats) ||
+      schedstats(SCHEDSTATS_RESET, SCHED_ALGORITHM_COUNT, 0) >= 0 ||
+      schedstats(0, SCHED_ALG_RR, 0) >= 0)
+    schedaggregatefail(s, previous_algorithm,
+                       "aggregate API validation failed");
+
+  for (int algorithm = SCHED_ALG_RR;
+       algorithm < SCHED_ALGORITHM_COUNT; algorithm++) {
+    if (schedstats(SCHEDSTATS_RESET, algorithm, 0) < 0 ||
+        schedstats(SCHEDSTATS_GET, algorithm, &rr_stats) < 0 ||
+        !empty_sched_aggregate(&rr_stats))
+      schedaggregatefail(s, previous_algorithm,
+                         "could not reset policy statistics");
+  }
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_RR) < 0)
+    schedaggregatefail(s, previous_algorithm, "could not select RR");
+  for (int i = 0; i < 2; i++) {
+    pids[i] = fork();
+    if (pids[i] < 0)
+      schedaggregatefail(s, previous_algorithm, "RR worker fork failed");
+    if (pids[i] == 0) {
+      rrbusy(i + 1);
+      exit(0);
+    }
+  }
+
+  int seen[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {
+    int status = -1;
+    pid = schedwait(&status, &metrics[i]);
+    if ((pid != pids[0] && pid != pids[1]) || status != 0)
+      schedaggregatefail(s, previous_algorithm, "RR worker reap failed");
+    int index = pid == pids[0] ? 0 : 1;
+    if (seen[index])
+      schedaggregatefail(s, previous_algorithm, "RR worker reaped twice");
+    seen[index] = 1;
+    waiting += metrics[i].waiting_time;
+    turnaround += metrics[i].turnaround_time;
+    response += metrics[i].response_time;
+    cpu += metrics[i].cpu_execution_time;
+    switches += metrics[i].context_switch_count;
+  }
+
+  if (schedstats(SCHEDSTATS_GET, SCHED_ALG_RR, &rr_stats) < 0 ||
+      !valid_sched_aggregate(&rr_stats) || rr_stats.total_processes != 2 ||
+      rr_stats.completed_processes != 2 ||
+      rr_stats.total_waiting_time != waiting ||
+      rr_stats.total_turnaround_time != turnaround ||
+      rr_stats.total_response_time != response ||
+      rr_stats.total_cpu_execution_time != cpu ||
+      rr_stats.total_context_switches != switches ||
+      rr_stats.average_waiting_time != waiting / 2 ||
+      rr_stats.average_turnaround_time != turnaround / 2 ||
+      rr_stats.average_response_time != response / 2)
+    schedaggregatefail(s, previous_algorithm,
+                       "RR aggregate totals or averages are incorrect");
+  saved_rr_stats = rr_stats;
+
+  if (schedstats(SCHEDSTATS_RESET, SCHED_ALG_FCFS, 0) < 0 ||
+      schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_FCFS) < 0)
+    schedaggregatefail(s, previous_algorithm, "could not initialize FCFS stats");
+  pid = fork();
+  if (pid < 0)
+    schedaggregatefail(s, previous_algorithm, "FCFS worker fork failed");
+  if (pid == 0) {
+    rrbusy(1);
+    exit(0);
+  }
+  struct sched_metrics fcfs_metrics;
+  int status;
+  if (schedwait(&status, &fcfs_metrics) != pid || status != 0 ||
+      schedstats(SCHEDSTATS_GET, SCHED_ALG_FCFS, &fcfs_stats) < 0 ||
+      !valid_sched_aggregate(&fcfs_stats) ||
+      fcfs_stats.total_processes != 1 ||
+      fcfs_stats.completed_processes != 1 ||
+      fcfs_stats.total_waiting_time != fcfs_metrics.waiting_time ||
+      fcfs_stats.total_turnaround_time != fcfs_metrics.turnaround_time ||
+      fcfs_stats.total_response_time != fcfs_metrics.response_time ||
+      fcfs_stats.total_cpu_execution_time !=
+          fcfs_metrics.cpu_execution_time ||
+      fcfs_stats.total_context_switches !=
+          fcfs_metrics.context_switch_count)
+    schedaggregatefail(s, previous_algorithm,
+                       "FCFS aggregates were mixed with RR statistics");
+  if (schedstats(SCHEDSTATS_GET, SCHED_ALG_RR, &rr_stats) < 0 ||
+      !same_sched_aggregate(&rr_stats, &saved_rr_stats))
+    schedaggregatefail(s, previous_algorithm,
+                       "FCFS execution changed RR statistics");
+
+  if (schedstats(SCHEDSTATS_RESET, SCHED_ALG_PRIORITY, 0) < 0 ||
+      schedstats(SCHEDSTATS_GET, SCHED_ALG_PRIORITY, &priority_stats) < 0 ||
+      !empty_sched_aggregate(&priority_stats) ||
+      schedstats(SCHEDSTATS_RESET, SCHED_ALG_RR, 0) < 0 ||
+      schedstats(SCHEDSTATS_GET, SCHED_ALG_RR, &rr_stats) < 0 ||
+      !empty_sched_aggregate(&rr_stats))
+    schedaggregatefail(s, previous_algorithm,
+                       "policy statistics did not reset independently");
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_PRIORITY) < 0)
+    schedaggregatefail(s, previous_algorithm, "could not select Priority");
+  pid = fork();
+  if (pid < 0)
+    schedaggregatefail(s, previous_algorithm, "concurrent worker fork failed");
+  concurrent_pids[0] = pid;
+  if (pid == 0) {
+    rrbusy(2);
+    exit(0);
+  }
+  for (int i = 0; i < 2; i++) {
+    int reader = fork();
+    if (reader < 0)
+      schedaggregatefail(s, previous_algorithm, "stats reader fork failed");
+    concurrent_pids[i + 1] = reader;
+    if (reader == 0)
+      schedaggregatereader();
+  }
+  for (int i = 0; i < 3; i++) {
+    int found = 0;
+    statuses[i] = -1;
+    reaped[i] = schedwait(&statuses[i], &metrics[0]);
+    for (int j = 0; j < 3; j++)
+      if (reaped[i] == concurrent_pids[j])
+        found = 1;
+    if (statuses[i] != 0 || !found)
+      schedaggregatefail(s, previous_algorithm,
+                         "concurrent stats reader failed");
+  }
+  if (schedstats(SCHEDSTATS_GET, SCHED_ALG_PRIORITY, &priority_stats) < 0 ||
+      !valid_sched_aggregate(&priority_stats) ||
+      priority_stats.total_processes != 3 ||
+      priority_stats.completed_processes != 3)
+    schedaggregatefail(s, previous_algorithm,
+                       "Priority aggregates missed completed processes");
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    schedaggregatefail(s, previous_algorithm,
+                       "could not restore scheduling policy");
+}
+
+static void
+schedworkloadfail(char *s, int previous_algorithm, char *reason)
+{
+  if (previous_algorithm >= 0 &&
+      schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    printf("%s: failed to restore scheduling policy\n", s);
+  printf("%s: %s\n", s, reason);
+  exit(1);
+}
+
+static int
+run_schedworkload_test(const struct sched_workload_scenario *scenario,
+                       int algorithm, uint64 *expected_checksums,
+                       int check_arrival_order)
+{
+  struct sched_metrics results[SCHED_WORKLOAD_MAX_JOBS];
+  struct sched_aggregate aggregate;
+  int pids[SCHED_WORKLOAD_MAX_JOBS];
+  int seen[SCHED_WORKLOAD_MAX_JOBS] = {0};
+  int created = 0;
+  int failed = 0;
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, algorithm) < 0 ||
+      schedstats(SCHEDSTATS_RESET, algorithm, 0) < 0)
+    return -1;
+
+  for (int i = 0; i < scenario->job_count; i++) {
+    const struct sched_workload_job *job = &scenario->jobs[i];
+    int pid;
+
+    if (job->arrival_delay_ticks > 0 &&
+        pause(job->arrival_delay_ticks) < 0) {
+      failed = 1;
+      break;
+    }
+
+    if (schedctl(SCHEDCTL_SET_NEXT_CHILD_PRIORITY, job->priority) < 0) {
+      failed = 1;
+      break;
+    }
+    pid = fork();
+    if (pid < 0) {
+      failed = 1;
+      break;
+    }
+    if (pid == 0) {
+      uint64 checksum;
+      checksum = sched_work_checksum(job->iterations);
+      exit(checksum == expected_checksums[i] ? 0 : 1);
+    }
+    pids[created++] = pid;
+  }
+
+  if (created != scenario->job_count)
+    failed = 1;
+  for (int i = 0; i < created; i++) {
+    struct sched_metrics metrics;
+    int status = -1;
+    int child_pid = schedwait(&status, &metrics);
+    int job_index = -1;
+
+    if (child_pid < 0) {
+      failed = 1;
+      for (int j = i; j < created; j++)
+        wait(0);
+      break;
+    }
+    for (int j = 0; j < created; j++)
+      if (pids[j] == child_pid)
+        job_index = j;
+    if (job_index < 0 || seen[job_index]) {
+      failed = 1;
+    } else {
+      seen[job_index] = 1;
+      results[job_index] = metrics;
+    }
+    if (status != 0)
+      failed = 1;
+  }
+
+  for (int i = 0; i < created; i++)
+    if (!seen[i])
+      failed = 1;
+  if (failed ||
+      schedstats(SCHEDSTATS_GET, algorithm, &aggregate) < 0 ||
+      aggregate.total_processes != scenario->job_count ||
+      aggregate.completed_processes != scenario->job_count)
+    return -1;
+
+  if (check_arrival_order) {
+    for (int i = 1; i < scenario->job_count; i++)
+      if (scenario->jobs[i].arrival_delay_ticks > 0 &&
+          results[i].arrival_time <= results[i - 1].arrival_time)
+        return -1;
+  }
+  return 0;
+}
+
+void
+schedworkloads(char *s)
+{
+  const struct sched_workload_scenario *small = &sched_workloads[0];
+  const struct sched_workload_scenario *arrivals = &sched_workloads[2];
+  const struct sched_workload_scenario *priority = &sched_workloads[4];
+  uint64 expected_small[SCHED_WORKLOAD_MAX_JOBS];
+  uint64 expected_arrivals[SCHED_WORKLOAD_MAX_JOBS];
+  uint64 expected_priority[SCHED_WORKLOAD_MAX_JOBS];
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+
+  if (previous_algorithm < 0)
+    schedworkloadfail(s, -1, "could not read scheduling policy");
+  for (int i = 0; i < small->job_count; i++)
+    expected_small[i] = sched_work_checksum(small->jobs[i].iterations);
+  for (int i = 0; i < arrivals->job_count; i++)
+    expected_arrivals[i] =
+        sched_work_checksum(arrivals->jobs[i].iterations);
+  for (int i = 0; i < priority->job_count; i++)
+    expected_priority[i] =
+        sched_work_checksum(priority->jobs[i].iterations);
+
+  for (int algorithm = SCHED_ALG_RR;
+       algorithm < SCHED_ALGORITHM_COUNT; algorithm++) {
+    for (int trial = 0; trial < 2; trial++)
+      if (run_schedworkload_test(small, algorithm, expected_small, 0) < 0)
+        schedworkloadfail(s, previous_algorithm,
+                          "repeated small workload was inconsistent");
+    if (run_schedworkload_test(arrivals, algorithm, expected_arrivals, 1) < 0)
+      schedworkloadfail(s, previous_algorithm,
+                        "controlled arrivals did not complete in order");
+  }
+
+  if (run_schedworkload_test(priority, SCHED_ALG_PRIORITY,
+                             expected_priority, 0) < 0)
+    schedworkloadfail(s, previous_algorithm,
+                      "priority workload did not complete");
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    schedworkloadfail(s, previous_algorithm,
+                      "could not restore scheduling policy");
+}
+
+static void
+fcfsfail(char *s, int previous_algorithm, char *reason)
+{
+  if (previous_algorithm >= 0 &&
+      schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    printf("%s: failed to restore scheduling policy\n", s);
+  printf("%s: %s\n", s, reason);
+  exit(1);
+}
+
+static void
+priorityfail(char *s, int previous_algorithm, char *reason)
+{
+  if (schedctl(SCHEDCTL_SET_SELF_PRIORITY, SCHED_DEFAULT_PRIORITY) < 0)
+    printf("%s: failed to restore process priority\n", s);
+  if (previous_algorithm >= 0 &&
+      schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    printf("%s: failed to restore scheduling policy\n", s);
+  printf("%s: %s\n", s, reason);
+  exit(1);
+}
+
+static void
+schedselectfail(char *s, int previous_algorithm, int child_pid, char *reason)
+{
+  if (child_pid > 0) {
+    if (kill(child_pid) < 0)
+      printf("%s: failed to stop switching-test worker\n", s);
+    if (wait(0) < 0)
+      printf("%s: failed to reap switching-test worker\n", s);
+  }
+  if (previous_algorithm >= 0 &&
+      schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    printf("%s: failed to restore scheduling policy\n", s);
+  printf("%s: %s\n", s, reason);
+  exit(1);
+}
+
+void
+schedselect(char *s)
+{
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+  int ready[2];
+  int pid;
+
+  if (previous_algorithm < 0)
+    schedselectfail(s, -1, -1, "could not read scheduling policy");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_RR) < 0)
+    schedselectfail(s, previous_algorithm, -1, "could not select RR");
+  if (pipe(ready) < 0)
+    schedselectfail(s, previous_algorithm, -1, "pipe failed");
+
+  pid = fork();
+  if (pid < 0)
+    schedselectfail(s, previous_algorithm, -1, "fork failed");
+  if (pid == 0) {
+    char started = 'R';
+    close(ready[0]);
+    if (write(ready[1], &started, 1) != 1)
+      exit(1);
+    close(ready[1]);
+    rrbusy(12);
+    exit(0);
+  }
+  close(ready[1]);
+  char started;
+  if (read(ready[0], &started, 1) != 1 || started != 'R')
+    schedselectfail(s, previous_algorithm, pid, "worker did not start");
+  close(ready[0]);
+
+  int algorithms[3] = {SCHED_ALG_RR, SCHED_ALG_FCFS, SCHED_ALG_PRIORITY};
+  for (int i = 0; i < 3; i++) {
+    if (schedctl(SCHEDCTL_SET_ALGORITHM, algorithms[i]) < 0 ||
+        schedctl(SCHEDCTL_GET_ALGORITHM, 0) != algorithms[i])
+      schedselectfail(s, previous_algorithm, pid, "policy switch failed");
+  }
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, -1) >= 0 ||
+      schedctl(SCHEDCTL_GET_ALGORITHM, 0) != SCHED_ALG_PRIORITY)
+    schedselectfail(s, previous_algorithm, pid,
+                    "invalid policy was not rejected atomically");
+
+  int status;
+  if (wait(&status) != pid || status != 0)
+    schedselectfail(s, previous_algorithm, -1,
+                    "worker failed during policy switching");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0 ||
+      schedctl(SCHEDCTL_GET_ALGORITHM, 0) != previous_algorithm)
+    schedselectfail(s, previous_algorithm, -1,
+                    "could not restore scheduling policy");
+}
+
+void
+fcfssched(char *s)
+{
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+
+  if (previous_algorithm < 0)
+    fcfsfail(s, -1, "could not read scheduling policy");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_FCFS) < 0)
+    fcfsfail(s, previous_algorithm, "could not select FCFS");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_PRIORITY) < 0 ||
+      schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_FCFS) < 0 ||
+      schedctl(SCHEDCTL_SET_ALGORITHM, -1) >= 0 ||
+      schedctl(SCHEDCTL_GET_ALGORITHM, 0) != SCHED_ALG_FCFS)
+    fcfsfail(s, previous_algorithm, "policy validation failed");
+
+  int pids[3];
+  for (int i = 0; i < 3; i++) {
+    pids[i] = fork();
+    if (pids[i] < 0)
+      fcfsfail(s, previous_algorithm, "fork failed");
+    if (pids[i] == 0) {
+      if (i == 1 && pause(2) < 0)
+        exit(1);
+      rrbusy(i + 1);
+      exit(i);
+    }
+  }
+
+  int seen[3] = {0, 0, 0};
+  for (int i = 0; i < 3; i++) {
+    int status;
+    int child = wait(&status);
+    int found = 0;
+
+    for (int j = 0; j < 3; j++) {
+      if (child == pids[j] && status == j && !seen[j]) {
+        seen[j] = 1;
+        found = 1;
+        break;
+      }
+    }
+    if (!found)
+      fcfsfail(s, previous_algorithm, "child lifecycle failed");
+  }
+
+  for (int i = 0; i < 3; i++) {
+    int pid = fork();
+    int status;
+
+    if (pid < 0)
+      fcfsfail(s, previous_algorithm, "slot-reuse fork failed");
+    if (pid == 0) {
+      rrbusy(1);
+      exit(i + 3);
+    }
+    if (wait(&status) != pid || status != i + 3)
+      fcfsfail(s, previous_algorithm, "slot-reuse child failed");
+  }
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    fcfsfail(s, previous_algorithm, "could not restore scheduling policy");
+}
+
+void
+prioritysched(char *s)
+{
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+  int pids[4];
+  int priorities[4] = {3, 3, 1, 0};
+  int seen[4] = {0, 0, 0, 0};
+
+  if (previous_algorithm < 0)
+    priorityfail(s, -1, "could not read scheduling policy");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_PRIORITY) < 0)
+    priorityfail(s, previous_algorithm, "could not select Priority");
+  if (schedctl(SCHEDCTL_SET_SELF_PRIORITY, -1) >= 0 ||
+      schedctl(SCHEDCTL_SET_SELF_PRIORITY, 4) >= 0 ||
+      schedctl(SCHEDCTL_SET_SELF_PRIORITY, SCHED_DEFAULT_PRIORITY) < 0)
+    priorityfail(s, previous_algorithm, "priority validation failed");
+
+  for (int i = 0; i < 4; i++) {
+    pids[i] = fork();
+    if (pids[i] < 0)
+      priorityfail(s, previous_algorithm, "fork failed");
+    if (pids[i] == 0) {
+      if (schedctl(SCHEDCTL_SET_SELF_PRIORITY, priorities[i]) < 0)
+        exit(1);
+      if (i == 3 && pause(1) < 0)
+        exit(1);
+      rrbusy(i + 2);
+      exit(i);
+    }
+  }
+
+  for (int i = 0; i < 4; i++) {
+    int status;
+    int child = wait(&status);
+    int found = 0;
+
+    for (int j = 0; j < 4; j++) {
+      if (child == pids[j] && status == j && !seen[j]) {
+        seen[j] = 1;
+        found = 1;
+        break;
+      }
+    }
+    if (!found)
+      priorityfail(s, previous_algorithm, "worker did not exit cleanly");
+  }
+
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    priorityfail(s, previous_algorithm, "could not restore scheduling policy");
+}
+
+struct priority_event {
+  int id;
+  int phase;
+};
+
+static int
+priorityeventwrite(int fd, int id, int phase)
+{
+  struct priority_event event;
+  int event_size = sizeof(event);
+
+  event.id = id;
+  event.phase = phase;
+  return write(fd, &event, event_size) == event_size ? 0 : -1;
+}
+
+static int
+priorityeventread(int fd, struct priority_event *event)
+{
+  int event_size = sizeof(*event);
+  int received = 0;
+
+  while (received < event_size) {
+    int n = read(fd, (char *)event + received, event_size - received);
+    if (n <= 0)
+      return -1;
+    received += n;
+  }
+  return 0;
+}
+
+// Run as `usertests priorityorder` with CPUS=1 to verify priority ordering
+// and equal-priority rotation independently of multicore completion order.
+void
+priorityorder(char *s)
+{
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+  int events[2];
+
+  if (previous_algorithm < 0)
+    priorityfail(s, -1, "could not read scheduling policy");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_PRIORITY) < 0 ||
+      schedctl(SCHEDCTL_SET_SELF_PRIORITY, 3) < 0)
+    priorityfail(s, previous_algorithm, "could not initialize Priority test");
+  if (schedctl(SCHEDCTL_SET_NEXT_CHILD_PRIORITY, -1) >= 0 ||
+      schedctl(SCHEDCTL_SET_NEXT_CHILD_PRIORITY, 4) >= 0)
+    priorityfail(s, previous_algorithm,
+                 "accepted an invalid next-child priority");
+  if (pipe(events) < 0)
+    priorityfail(s, previous_algorithm, "pipe failed");
+
+  for (int i = 0; i < 2; i++) {
+    if (schedctl(SCHEDCTL_SET_NEXT_CHILD_PRIORITY, 2) < 0)
+      priorityfail(s, previous_algorithm,
+                   "could not configure equal-priority worker");
+    int pid = fork();
+    if (pid < 0)
+      priorityfail(s, previous_algorithm, "equal-priority fork failed");
+    if (pid == 0) {
+      close(events[0]);
+      if (priorityeventwrite(events[1], i, 0) < 0)
+        exit(1);
+      rrbusy(3);
+      if (priorityeventwrite(events[1], i, 1) < 0)
+        exit(1);
+      close(events[1]);
+      exit(0);
+    }
+  }
+  close(events[1]);
+
+  int started_workers[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {
+    struct priority_event event;
+    if (priorityeventread(events[0], &event) < 0 || event.phase != 0 ||
+        event.id < 0 || event.id >= 2 || started_workers[event.id])
+      priorityfail(s, previous_algorithm,
+                   "equal-priority workers did not both receive CPU time");
+    started_workers[event.id] = 1;
+  }
+  int completed[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {
+    struct priority_event event;
+    if (priorityeventread(events[0], &event) < 0 || event.phase != 1 ||
+        event.id < 0 || event.id >= 2 || completed[event.id])
+      priorityfail(s, previous_algorithm, "equal-priority worker failed");
+    completed[event.id] = 1;
+  }
+  close(events[0]);
+  for (int i = 0; i < 2; i++) {
+    int status;
+    if (wait(&status) < 0 || status != 0)
+      priorityfail(s, previous_algorithm, "equal-priority child did not exit");
+  }
+  if (schedctl(SCHEDCTL_SET_SELF_PRIORITY, SCHED_DEFAULT_PRIORITY) < 0)
+    priorityfail(s, previous_algorithm, "could not reset test priority");
+
+  int ready_pipe[2], gate_pipe[2], finished_pipe[2];
+  if (pipe(ready_pipe) < 0 || pipe(gate_pipe) < 0 ||
+      pipe(finished_pipe) < 0)
+    priorityfail(s, previous_algorithm, "arrival-test pipe failed");
+
+  int worker_pids[2];
+  for (int i = 0; i < 2; i++) {
+    int priority = i == 0 ? 2 : 3;
+    if (schedctl(SCHEDCTL_SET_NEXT_CHILD_PRIORITY, priority) < 0)
+      priorityfail(s, previous_algorithm,
+                   "could not configure arrival-test worker");
+    worker_pids[i] = fork();
+    if (worker_pids[i] < 0)
+      priorityfail(s, previous_algorithm, "arrival-test fork failed");
+    if (worker_pids[i] == 0) {
+      struct priority_event event;
+      int event_size = sizeof(event);
+      event.id = i;
+      event.phase = 0;
+      close(ready_pipe[0]);
+      close(gate_pipe[1]);
+      close(finished_pipe[0]);
+      if (write(ready_pipe[1], &event, event_size) != event_size)
+        exit(1);
+      char gate;
+      if (read(gate_pipe[0], &gate, 1) != 1)
+        exit(1);
+      event.phase = 1;
+      if (write(finished_pipe[1], &event, event_size) != event_size)
+        exit(1);
+      close(ready_pipe[1]);
+      close(gate_pipe[0]);
+      close(finished_pipe[1]);
+      exit(0);
+    }
+  }
+  close(ready_pipe[1]);
+  close(gate_pipe[0]);
+  close(finished_pipe[1]);
+
+  int ready_workers[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {
+    struct priority_event event;
+    if (priorityeventread(ready_pipe[0], &event) < 0 || event.phase != 0 ||
+        event.id < 0 || event.id >= 2 || ready_workers[event.id])
+      priorityfail(s, previous_algorithm,
+                   "arrival-test workers did not reach the gate");
+    ready_workers[event.id] = 1;
+  }
+  close(ready_pipe[0]);
+  if (write(gate_pipe[1], "go", 2) != 2)
+    priorityfail(s, previous_algorithm, "could not release arrival-test workers");
+  close(gate_pipe[1]);
+
+  struct priority_event finished;
+  if (priorityeventread(finished_pipe[0], &finished) < 0 ||
+      finished.phase != 1 || finished.id != 1 ||
+      priorityeventread(finished_pipe[0], &finished) < 0 ||
+      finished.phase != 1 || finished.id != 0)
+    priorityfail(s, previous_algorithm,
+                 "new high-priority work did not run ahead of low-priority work");
+  close(finished_pipe[0]);
+
+  for (int i = 0; i < 2; i++) {
+    int status;
+    int child = wait(&status);
+    if ((child != worker_pids[0] && child != worker_pids[1]) || status != 0)
+      priorityfail(s, previous_algorithm, "priority worker did not exit cleanly");
+  }
+  if (schedctl(SCHEDCTL_SET_SELF_PRIORITY, SCHED_DEFAULT_PRIORITY) < 0)
+    priorityfail(s, previous_algorithm, "could not reset test priority");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    priorityfail(s, previous_algorithm, "could not restore scheduling policy");
+}
+
+struct fcfs_event {
+  int id;
+  int phase;
+};
+
+// Run as `usertests fcfsorder` with CPUS=1 to assert FCFS run-to-block/exit
+// order without conflating it with concurrent execution on multiple harts.
+void
+fcfsorder(char *s)
+{
+  int previous_algorithm = schedctl(SCHEDCTL_GET_ALGORITHM, 0);
+  int fds[2];
+
+  if (previous_algorithm < 0)
+    fcfsfail(s, -1, "could not read scheduling policy");
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, SCHED_ALG_FCFS) < 0)
+    fcfsfail(s, previous_algorithm, "could not select FCFS");
+  if (pipe(fds) < 0)
+    fcfsfail(s, previous_algorithm, "pipe failed");
+
+  for (int i = 0; i < 3; i++) {
+    int pid = fork();
+    if (pid < 0)
+      fcfsfail(s, previous_algorithm, "fork failed");
+    if (pid == 0) {
+      struct fcfs_event event;
+      int event_size = sizeof(event);
+
+      close(fds[0]);
+      event.id = i;
+      event.phase = 0;
+      if (write(fds[1], &event, event_size) != event_size)
+        exit(1);
+      rrbusy(i + 1);
+      event.phase = 1;
+      if (write(fds[1], &event, event_size) != event_size)
+        exit(1);
+      close(fds[1]);
+      exit(0);
+    }
+  }
+  close(fds[1]);
+
+  for (int i = 0; i < 3; i++) {
+    for (int phase = 0; phase < 2; phase++) {
+      struct fcfs_event event;
+      int received = 0;
+      int event_size = sizeof(event);
+
+      while (received < event_size) {
+        int n = read(fds[0], (char *)&event + received,
+                     event_size - received);
+        if (n <= 0)
+          fcfsfail(s, previous_algorithm, "event read failed");
+        received += n;
+      }
+      if (event.id != i || event.phase != phase)
+        fcfsfail(s, previous_algorithm, "ready-order execution mismatch");
+    }
+  }
+  close(fds[0]);
+
+  for (int i = 0; i < 3; i++) {
+    int status;
+    int pid = wait(&status);
+    if (pid < 0 || status != 0)
+      fcfsfail(s, previous_algorithm, "worker did not exit cleanly");
+  }
+  if (schedctl(SCHEDCTL_SET_ALGORITHM, previous_algorithm) < 0)
+    fcfsfail(s, previous_algorithm, "could not restore scheduling policy");
+}
+
+void
+rrquantum(char *s)
+{
+  struct sysinfo before, after;
+  int pid, status;
+
+  if (sysinfo(&before) < 0) {
+    printf("%s: sysinfo failed\n", s);
+    exit(1);
+  }
+
+  pid = fork();
+  if (pid < 0) {
+    printf("%s: single-process fork failed\n", s);
+    exit(1);
+  }
+  if (pid == 0) {
+    rrbusy(3);
+    exit(0);
+  }
+  if (wait(&status) != pid || status != 0) {
+    printf("%s: single-process wait failed\n", s);
+    exit(1);
+  }
+  if (sysinfo(&after) < 0 ||
+      after.context_switches < before.context_switches + 3) {
+    printf("%s: timer quantum did not rotate runnable work\n", s);
+    exit(1);
+  }
+
+  int pids[3];
+  for (int i = 0; i < 3; i++) {
+    pids[i] = fork();
+    if (pids[i] < 0) {
+      printf("%s: concurrent fork failed\n", s);
+      exit(1);
+    }
+    if (pids[i] == 0) {
+      rrbusy(i + 2);
+      exit(i);
+    }
+  }
+
+  int seen[3] = {0, 0, 0};
+  for (int i = 0; i < 3; i++) {
+    int child = wait(&status);
+    int found = 0;
+    for (int j = 0; j < 3; j++) {
+      if (child == pids[j] && status == j && !seen[j]) {
+        seen[j] = 1;
+        found = 1;
+        break;
+      }
+    }
+    if (!found) {
+      printf("%s: concurrent wait returned unexpected child or status\n", s);
+      exit(1);
+    }
+  }
+
+  pid = fork();
+  if (pid < 0) {
+    printf("%s: sleeper fork failed\n", s);
+    exit(1);
+  }
+  if (pid == 0) {
+    if (pause(2) < 0)
+      exit(1);
+    exit(0);
+  }
+  if (wait(&status) != pid || status != 0) {
+    printf("%s: sleeper did not wake and exit\n", s);
+    exit(1);
+  }
 }
 
 // try to find any races between exit and wait
@@ -2987,6 +3967,13 @@ struct test {
   {killstatus, "killstatus"},
   {killzero, "killzero"},
   {preempt, "preempt"},
+  {rrquantum, "rrquantum"},
+  {schedselect, "schedselect"},
+  {fcfssched, "fcfssched"},
+  {prioritysched, "prioritysched"},
+  {schedmetrics, "schedmetrics"},
+  {schedaggregates, "schedaggregates"},
+  {schedworkloads, "schedworkloads"},
   {exitwait, "exitwait"},
   {reparent, "reparent"},
   {twochildren, "twochildren"},
@@ -3529,6 +4516,18 @@ main(int argc, char *argv[])
   } else if (argc > 1) {
     printf("Usage: usertests [-c] [-C] [-q] [testname]\n");
     exit(1);
+  }
+  if (justone != 0 && strcmp(justone, "fcfsorder") == 0) {
+    if (!run(fcfsorder, "fcfsorder"))
+      exit(1);
+    printf("ALL TESTS PASSED\n");
+    exit(0);
+  }
+  if (justone != 0 && strcmp(justone, "priorityorder") == 0) {
+    if (!run(priorityorder, "priorityorder"))
+      exit(1);
+    printf("ALL TESTS PASSED\n");
+    exit(0);
   }
   if (drivetests(quick, continuous, justone)) {
     exit(1);

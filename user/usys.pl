@@ -44,3 +44,7 @@ entry("pause");
 entry("uptime");
 entry("sync");
 entry("sysinfo");
+entry("schedctl");
+entry("schedwait");
+entry("schedstats");
+entry("pagectl");

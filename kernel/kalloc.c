@@ -27,6 +27,8 @@ struct {
   uint64 page_allocations;
 } kmem;
 
+
+
 void
 getmemstats(struct sysinfo *info)
 {

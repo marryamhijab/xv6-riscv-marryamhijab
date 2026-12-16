@@ -10,6 +10,7 @@ struct sleeplock;
 struct stat;
 struct superblock;
 struct sysinfo;
+struct pagestats;
 
 // bio.c
 void            binit(void);
@@ -96,10 +97,17 @@ struct proc*    myproc();
 void            procinit(void);
 void            scheduler(void) __attribute__((noreturn));
 void            sched(void);
+int             sched_quantum_expired(void);
+int             sched_get_algorithm(void);
+int             sched_set_algorithm(int);
+int             sched_set_self_priority(int);
+int             sched_set_next_child_priority(int);
 void            sleep_prepare(void*);
 void            sleep(void);
 void            userinit(void);
 int             kwait(uint64);
+int             kschedwait(uint64, uint64);
+int             kschedstats(int, int, uint64);
 void            wakeup(void*);
 void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
@@ -166,7 +174,7 @@ int             mappages(pagetable_t, uint64, uint64, uint64, int);
 pagetable_t     uvmcreate(void);
 uint64          uvmalloc(pagetable_t, uint64, uint64, int);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
-int             uvmcopy(pagetable_t, pagetable_t, uint64);
+int             uvmcopy(pagetable_t, pagetable_t, uint64, int, int);
 void            uvmfree(pagetable_t, uint64);
 void            uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
@@ -186,8 +194,47 @@ void            plic_complete(int);
 
 // virtio_disk.c
 void            virtio_disk_init(void);
-void            virtio_disk_rw(struct buf *, int);
+int             virtio_disk_rw(struct buf *, int);
 void            virtio_disk_intr(void);
+
+// swap.c
+void            swapinit(void);
+int             swap_alloc(void);
+int             swap_free(int);
+int             swap_slot_valid(int);
+int             swap_free_slots(void);
+int             swap_write_page(int, void *);
+int             swap_read_page(int, void *);
+
+// page.c
+void            pageinit(void);
+int             page_register(int, uint64, uint64, int);
+int             page_remove(int, uint64);
+int             page_remove_frame(uint64);
+int             page_remove_process(int);
+int             page_find(int, uint64);
+int             page_mark_accessed(int, uint64);
+int             page_mark_dirty(int, uint64);
+int             page_resident_count(void);
+int             page_is_valid_user_mapping(int, uint64, uint64);
+void            *page_alloc_frame(void);
+int             page_evict_fifo(void);
+int             page_evict_lru(void);
+int             page_set_policy(int);
+int             page_get_policy(void);
+uint64          page_handle_resident_fault(uint64 *, int, uint64, int);
+uint64          page_restore_swapped(uint64 *, int, uint64, int);
+int             page_pin(int, uint64);
+void            page_unpin(int, uint64);
+int             page_copy_for_fork(pagetable_t, int, int, uint64);
+int             page_remove_range(int, uint64, uint64);
+void            page_reset_stats(void);
+void            page_get_stats(struct pagestats *);
+void            page_record_fault(void);
+void            page_record_replacement(void);
+void            page_record_access(uint64);
+void            page_record_disk_read(void);
+void            page_record_disk_write(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x) / sizeof((x)[0]))

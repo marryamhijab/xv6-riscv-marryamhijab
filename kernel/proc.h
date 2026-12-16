@@ -1,4 +1,6 @@
 // Saved registers for kernel context switches.
+#include "sched.h"
+
 struct context {
   uint64 ra;
   uint64 sp;
@@ -24,9 +26,13 @@ struct cpu {
   struct context context; // swtch() here to enter scheduler().
   int noff;               // Depth of push_off() nesting.
   int intena;             // Were interrupts enabled before push_off()?
+  uint64 timer_interrupts;    // Local periodic timer events.
+  uint64 sched_quantum_start; // Timer count at the current dispatch.
 };
 
 extern struct cpu cpus[NCPU];
+extern struct spinlock scheduler_lock;
+extern struct scheduler_config scheduler_config;
 
 // per-process data for the trap handling code in trampoline.S.
 // sits in a page by itself just under the trampoline page in the
@@ -88,6 +94,9 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  int priority;         // Scheduler priority; protected by p->lock
+  int next_child_priority; // One-shot priority override for the next fork.
+  struct sched_proc_stats sched_stats; // Protected by p->lock
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

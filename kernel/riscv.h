@@ -296,7 +296,7 @@ r_mcounteren()
   return x;
 }
 
-// machine-mode cycle counter
+// machine-mode time counter
 static inline uint64
 r_time()
 {

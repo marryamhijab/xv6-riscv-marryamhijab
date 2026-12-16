@@ -7,6 +7,8 @@
 #include "proc.h"
 #include "vm.h"
 #include "sysinfo.h"
+#include "sched.h"
+#include "page.h"
 
 uint64
 sys_exit(void)
@@ -131,4 +133,90 @@ sys_sysinfo(void)
               sizeof(info)) < 0)
     return -1;
   return 0;
+}
+
+uint64
+sys_schedctl(void)
+{
+  int operation, value;
+
+  argint(0, &operation);
+  argint(1, &value);
+  if (operation == SCHEDCTL_GET_ALGORITHM)
+    return sched_get_algorithm();
+  if (operation == SCHEDCTL_SET_ALGORITHM)
+    return sched_set_algorithm(value);
+  if (operation == SCHEDCTL_SET_SELF_PRIORITY)
+    return sched_set_self_priority(value);
+  if (operation == SCHEDCTL_SET_NEXT_CHILD_PRIORITY)
+    return sched_set_next_child_priority(value);
+  return -1;
+}
+
+uint64
+sys_schedwait(void)
+{
+  uint64 status_addr, metrics_addr;
+  struct proc *p = myproc();
+
+  argaddr(0, &status_addr);
+  argaddr(1, &metrics_addr);
+  if (metrics_addr == 0 || metrics_addr >= p->sz ||
+      metrics_addr + sizeof(struct sched_metrics) < metrics_addr ||
+      metrics_addr + sizeof(struct sched_metrics) > p->sz)
+    return -1;
+  return kschedwait(status_addr, metrics_addr);
+}
+
+uint64
+sys_schedstats(void)
+{
+  int operation, algorithm;
+  uint64 stats_addr;
+  struct proc *p = myproc();
+
+  argint(0, &operation);
+  argint(1, &algorithm);
+  argaddr(2, &stats_addr);
+  if (operation == SCHEDSTATS_GET &&
+      (stats_addr == 0 || stats_addr >= p->sz ||
+       stats_addr + sizeof(struct sched_aggregate) < stats_addr ||
+       stats_addr + sizeof(struct sched_aggregate) > p->sz))
+    return -1;
+  return kschedstats(operation, algorithm, stats_addr);
+}
+
+uint64
+sys_pagectl(void)
+{
+  int operation, policy;
+  uint64 stats_addr;
+  struct proc *p = myproc();
+  struct pagestats stats;
+
+  argint(0, &operation);
+  argint(1, &policy);
+  argaddr(2, &stats_addr);
+
+  if (operation == PAGECTL_GET_POLICY)
+    return page_get_policy();
+  if (operation == PAGECTL_SET_POLICY) {
+    if (policy != PAGE_POLICY_FIFO && policy != PAGE_POLICY_LRU)
+      return -1;
+    return page_set_policy(policy) < 0 ? -1 : 0;
+  }
+  if (operation == PAGECTL_RESET_STATS) {
+    page_reset_stats();
+    return 0;
+  }
+  if (operation == PAGECTL_GET_STATS) {
+    if (stats_addr == 0)
+      return -1;
+    page_get_stats(&stats);
+    if (copyout(p->pagetable, p->sz, stats_addr,
+                (char *)&stats, sizeof(stats)) < 0)
+      return -1;
+    return 0;
+  }
+  return -1;
 }

@@ -7,6 +7,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "page.h"
 
 /*
  * the kernel's page table.
@@ -195,6 +196,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
   pte_t *pte;
+  int changed = 0;
 
   if ((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
@@ -206,10 +208,14 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
       continue;
     if (do_free) {
       uint64 pa = PTE2PA(*pte);
+      page_remove_frame(pa);
       kfree((void *)pa);
     }
     *pte = 0;
+    changed = 1;
   }
+  if (changed)
+    sfence_vma();
 }
 
 // Allocate PTEs and physical memory to grow a process from oldsz to
@@ -219,22 +225,32 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
   uint64 a;
+  uint64 base;
+  struct proc *p = myproc();
 
   if (newsz < oldsz)
     return oldsz;
 
-  oldsz = PGROUNDUP(oldsz);
-  for (a = oldsz; a < newsz; a += PGSIZE) {
-    mem = kalloc();
+  base = PGROUNDUP(oldsz);
+  for (a = base; a < newsz; a += PGSIZE) {
+    mem = page_alloc_frame();
     if (mem == 0) {
-      uvmdealloc(pagetable, a, oldsz);
+      uvmunmap(pagetable, base, (a - base) / PGSIZE, 1);
       return 0;
     }
     memset(mem, 0, PGSIZE);
     if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) !=
         0) {
       kfree(mem);
-      uvmdealloc(pagetable, a, oldsz);
+      uvmunmap(pagetable, base, (a - base) / PGSIZE, 1);
+      return 0;
+    }
+    if (p != 0 &&
+        page_register(p->pid, a, (uint64)mem,
+                      PTE_R | PTE_U | xperm) < 0 &&
+        (xperm & PTE_X) == 0) {
+      uvmunmap(pagetable, base,
+               (a - base + PGSIZE) / PGSIZE, 1);
       return 0;
     }
   }
@@ -273,7 +289,9 @@ freewalk(pagetable_t pagetable)
       freewalk((pagetable_t)child);
       pagetable[i] = 0;
     } else if (pte & PTE_V) {
-      panic("freewalk: leaf");
+      kfree((void *)PTE2PA(pte));
+      page_remove_frame(PTE2PA(pte));
+      pagetable[i] = 0;
     }
   }
   kfree((void *)pagetable);
@@ -296,25 +314,43 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
 int
-uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+uvmcopy(pagetable_t old, pagetable_t new, uint64 sz,
+        int oldpid, int newpid)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
   char *mem;
+  (void)oldpid;
 
   for (i = 0; i < sz; i += PGSIZE) {
-    if ((pte = walk(old, i, 0)) == 0)
-      continue; // page table entry hasn't been allocated
-    if ((*pte & PTE_V) == 0)
-      continue; // physical page hasn't been allocated
+    pte = walk(old, i, 0);
+    if (pte == 0)
+      continue;
+    if ((*pte & PTE_V) == 0) {
+      if (page_copy_for_fork(new, oldpid, newpid, i) < 0)
+        goto err;
+      continue;
+    }
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
+    if ((flags & PTE_U) != 0 && (flags & PTE_X) == 0)
+      page_pin(oldpid, i);
+    if ((mem = page_alloc_frame()) == 0) {
+      if ((flags & PTE_U) != 0 && (flags & PTE_X) == 0)
+        page_unpin(oldpid, i);
       goto err;
+    }
     memmove(mem, (char *)pa, PGSIZE);
+    if ((flags & PTE_U) != 0 && (flags & PTE_X) == 0)
+      page_unpin(oldpid, i);
     if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
       kfree(mem);
+      goto err;
+    }
+    if ((flags & PTE_U) != 0 && (flags & PTE_X) == 0 &&
+        page_register(newpid, i, (uint64)mem, flags) < 0) {
+      uvmunmap(new, i, 1, 1);
       goto err;
     }
   }
@@ -346,6 +382,7 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
 {
   uint64 n, va0, pa0;
   pte_t *pte;
+  struct proc *p;
 
   while (len > 0) {
     va0 = PGROUNDDOWN(dstva);
@@ -358,16 +395,27 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
         return -1;
       }
     }
+    p = myproc();
+    if (p != 0)
+      page_pin(p->pid, va0);
 
     pte = walk(pagetable, va0, 0);
     // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0)
+    if ((*pte & PTE_W) == 0) {
+      if (p != 0)
+        page_unpin(p->pid, va0);
       return -1;
+    }
 
     n = PGSIZE - (dstva - va0);
     if (n > len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
+    if (p != 0) {
+      page_mark_dirty(p->pid, va0);
+      page_mark_accessed(p->pid, va0);
+      page_unpin(p->pid, va0);
+    }
 
     len -= n;
     src += n;
@@ -383,6 +431,7 @@ int
 copyin(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva, uint64 len)
 {
   uint64 n, va0, pa0;
+  struct proc *p = myproc();
 
   while (len > 0) {
     va0 = PGROUNDDOWN(srcva);
@@ -392,6 +441,8 @@ copyin(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva, uint64 len)
         return -1;
       }
     }
+    if (p != 0)
+      page_pin(p->pid, va0);
     n = PGSIZE - (srcva - va0);
     if (n > len)
       n = len;
@@ -400,6 +451,10 @@ copyin(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva, uint64 len)
     len -= n;
     dst += n;
     srcva = va0 + PGSIZE;
+    if (p != 0) {
+      page_mark_accessed(p->pid, va0);
+      page_unpin(p->pid, va0);
+    }
   }
   return 0;
 }
@@ -414,6 +469,7 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
 {
   uint64 n, va0, pa0;
   int got_null = 0;
+  struct proc *proc = myproc();
 
   while (got_null == 0 && max > 0) {
     va0 = PGROUNDDOWN(srcva);
@@ -423,6 +479,8 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
         return -1;
       }
     }
+    if (proc != 0)
+      page_pin(proc->pid, va0);
     n = PGSIZE - (srcva - va0);
     if (n > max)
       n = max;
@@ -443,6 +501,10 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
     }
 
     srcva = va0 + PGSIZE;
+    if (proc != 0) {
+      page_mark_accessed(proc->pid, va0);
+      page_unpin(proc->pid, va0);
+    }
   }
   if (got_null) {
     return 0;
@@ -459,14 +521,26 @@ uint64
 vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
+  struct proc *p = myproc();
 
   if (va >= psz)
     return 0;
   va = PGROUNDDOWN(va);
+  page_record_fault();
+  if (p != 0) {
+    mem = page_handle_resident_fault(pagetable, p->pid, va, read);
+    if (mem != 0)
+      return mem;
+    mem = page_restore_swapped(pagetable, p->pid, va, read);
+    if (mem != 0)
+      return mem;
+    if (page_find(p->pid, va))
+      return 0;
+  }
   if (ismapped(pagetable, va)) {
     return 0;
   }
-  mem = (uint64)kalloc();
+  mem = (uint64)page_alloc_frame();
   if (mem == 0)
     return 0;
   memset((void *)mem, 0, PGSIZE);
@@ -474,6 +548,14 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
     kfree((void *)mem);
     return 0;
   }
+  if (p != 0 &&
+      page_register(p->pid, va, mem,
+                    PTE_W | PTE_U | PTE_R) < 0) {
+    uvmunmap(pagetable, va, 1, 1);
+    return 0;
+  }
+  if (p != 0 && read == 0)
+    page_mark_dirty(p->pid, va);
   return mem;
 }
 
