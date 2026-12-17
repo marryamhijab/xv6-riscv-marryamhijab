@@ -6,6 +6,19 @@ struct stat;
 int fork(void);
 int exit(int) __attribute__((noreturn));
 int wait(int *);
+int clone(void (*)(void *), void *, void *, uint64, void (*)(void));
+int thread_self(void);
+int thread_create(void (*)(void *), void *, void *, uint64);
+void thread_exit(void *) __attribute__((noreturn));
+int thread_join(int, void **);
+
+struct thread_mutex {
+  int handle;
+};
+
+int thread_mutex_init(struct thread_mutex *);
+int thread_mutex_lock(struct thread_mutex *);
+int thread_mutex_unlock(struct thread_mutex *);
 int pipe(int *);
 int write(int, const void *, int);
 int read(int, void *, int);

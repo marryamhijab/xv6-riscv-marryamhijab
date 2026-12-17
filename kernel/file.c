@@ -94,7 +94,8 @@ filestat(struct file *f, uint64 addr)
     ilock(f->ip);
     stati(f->ip, &st);
     iunlock(f->ip);
-    if (copyout(p->pagetable, p->sz, addr, (char *)&st, sizeof(st)) < 0)
+    if (copyout(p->address_space->pagetable, p->address_space->sz,
+                addr, (char *)&st, sizeof(st)) < 0)
       return -1;
     return 0;
   }

@@ -7,6 +7,7 @@
 #include "defs.h"
 #include "sysinfo.h"
 #include "page.h"
+#include "sleeplock.h"
 
 struct cpu cpus[NCPU];
 
@@ -16,15 +17,31 @@ struct proc *initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
+static uint64 nexttid = 1ULL << 30;
+static struct spinlock tid_lock;
+
+#define NTHREAD_MUTEX 64
+struct thread_mutex_entry {
+  int in_use;
+  int handle;
+  struct thread_group *group;
+  uint64 owner_tid;
+  int locked;
+};
+
+static struct thread_mutex_entry thread_mutexes[NTHREAD_MUTEX];
+static struct spinlock thread_mutex_lock;
+static uint64 next_mutex_handle = 1;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+static void proc_exit(int, uint64) __attribute__((noreturn));
 
 extern char trampoline[]; // trampoline.S
 
 // helps ensure that wakeups of wait()ing
 // parents are not lost. helps obey the
-// memory model when using p->parent.
+// memory model when using p->parent_group.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 struct spinlock procstats_lock;
@@ -200,10 +217,12 @@ procinit(void)
   struct proc *p;
 
   initlock(&pid_lock, "nextpid");
+  initlock(&tid_lock, "nexttid");
   initlock(&wait_lock, "wait_lock");
   initlock(&procstats_lock, "procstats");
   initlock(&scheduler_lock, "scheduler");
   initlock(&scheduler_stats_lock, "scheduler_stats");
+  initlock(&thread_mutex_lock, "thread_mutex");
 
   // All supported policies use the ready-sequence process-table scan.
   scheduler_config.algorithm = SCHED_ALG_RR;
@@ -333,12 +352,31 @@ allocpid()
   return pid;
 }
 
-// Look in the process table for an UNUSED proc.
-// If found, initialize state required to run in the kernel,
-// and return with p->lock held.
-// If there are no free procs, or a memory allocation fails, return 0.
+static uint64
+alloctid(int pid)
+{
+  uint64 tid;
+
+  acquire(&tid_lock);
+  if (nexttid > 0x7fffffffULL) {
+    release(&tid_lock);
+    return 0;
+  }
+  if (nexttid == (uint64)pid)
+    nexttid++;
+  if (nexttid > 0x7fffffffULL) {
+    release(&tid_lock);
+    return 0;
+  }
+  tid = nexttid++;
+  release(&tid_lock);
+
+  return tid;
+}
+
+// Reserve an UNUSED process slot and allocate its thread-private resources.
 static struct proc *
-allocproc(void)
+allocproc_slot(void)
 {
   struct proc *p;
 
@@ -353,17 +391,82 @@ allocproc(void)
   return 0;
 
 found:
-  page_remove_process(p->pid);
   resetschedproc(p);
-  p->pid = allocpid();
+  p->pid = 0;
+  p->tid = 0;
   p->state = USED;
-
-  // Allocate a trapframe page.
-  if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+  p->sz = 0;
+  p->pagetable = 0;
+  p->group = 0;
+  p->address_space = 0;
+  p->parent_group = 0;
+  p->trapframe_va =
+      TRAMPOLINE - ((uint64)(p - proc) + 1) * PGSIZE;
+  p->trapframe_mapped = 0;
+  p->thread_next = 0;
+  p->thread_active = 0;
+  p->join_claimed = 0;
+  p->exit_value = 0;
+  p->user_stack_start = 0;
+  p->user_stack_end = 0;
+  p->chan = 0;
+  p->killed = 0;
+  p->name[0] = 0;
+  p->trapframe = (struct trapframe *)kalloc();
+  if (p->trapframe == 0) {
     freeproc(p);
     release(&p->lock);
     return 0;
   }
+
+  memset(&p->context, 0, sizeof(p->context));
+  p->context.ra = (uint64)forkret;
+  p->context.sp = p->kstack + PGSIZE;
+  return p;
+}
+
+// Allocate a process slot with an independent process group and address space.
+// Returns with p->lock held.
+static struct proc *
+allocproc(void)
+{
+  struct proc *p = allocproc_slot();
+
+  if (p == 0)
+    return 0;
+  p->pid = allocpid();
+  p->tid = alloctid(p->pid);
+  if (p->tid == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  p->thread_active = 1;
+
+  p->group = (struct thread_group *)kalloc();
+  if (p->group == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  memset(p->group, 0, PGSIZE);
+  initlock(&p->group->lock, "thread_group");
+  initlock(&p->group->address_space.lock, "address_space");
+  p->group->pid = p->pid;
+  p->group->leader = p;
+  p->group->threads = p;
+  p->group->active_threads = 1;
+  p->group->references = 1;
+  p->group->address_space.references = 1;
+  p->address_space = &p->group->address_space;
+  p->group->address_space.vm_lock =
+      (struct sleeplock *)kalloc();
+  if (p->group->address_space.vm_lock == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  initsleeplock(p->group->address_space.vm_lock, "address_space_vm");
 
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
@@ -372,12 +475,9 @@ found:
     release(&p->lock);
     return 0;
   }
-
-  // Set up new context to start executing at forkret,
-  // which returns to user space.
-  memset(&p->context, 0, sizeof(p->context));
-  p->context.ra = (uint64)forkret;
-  p->context.sp = p->kstack + PGSIZE;
+  p->trapframe_mapped = 1;
+  p->address_space->pagetable = p->pagetable;
+  p->address_space->sz = 0;
 
   return p;
 }
@@ -388,19 +488,74 @@ found:
 static void
 freeproc(struct proc *p)
 {
-  page_remove_process(p->pid);
-  if (p->trapframe)
-    kfree((void *)p->trapframe);
+  struct thread_group *group = p->group;
+  struct trapframe *trapframe = p->trapframe;
+  struct sleeplock *vm_lock = 0;
+  uint64 trapframe_va = p->trapframe_va;
+  int trapframe_mapped = p->trapframe_mapped;
+  pagetable_t pagetable = 0;
+  uint64 sz = 0;
+
   p->trapframe = 0;
-  if (p->pagetable)
-    proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
   p->sz = 0;
+  p->user_stack_start = 0;
+  p->user_stack_end = 0;
   p->pid = 0;
+  p->tid = 0;
   p->name[0] = 0;
+  p->trapframe_va = 0;
+  p->trapframe_mapped = 0;
+  p->thread_next = 0;
+  p->thread_active = 0;
+  p->join_claimed = 0;
+  p->exit_value = 0;
+  p->address_space = 0;
+  p->group = 0;
+  p->parent_group = 0;
+  if (group) {
+    uint address_refs, group_refs;
+
+    acquire(&group->lock);
+    if (trapframe_mapped) {
+      pagetable = group->address_space.pagetable;
+      if (pagetable == 0)
+        panic("missing trapframe page table");
+      uvmunmap(pagetable, trapframe_va, 1, 0);
+    }
+    if (group->address_space.references == 0 || group->references == 0)
+      panic("resource reference underflow");
+    address_refs = group->address_space.references--;
+    group_refs = group->references--;
+    if ((address_refs == 1) != (group_refs == 1))
+      panic("resource reference mismatch");
+    if (address_refs == 1) {
+      acquire(&group->address_space.lock);
+      pagetable = group->address_space.pagetable;
+      sz = group->address_space.sz;
+      group->address_space.pagetable = 0;
+      group->address_space.sz = 0;
+      vm_lock = group->address_space.vm_lock;
+      group->address_space.vm_lock = 0;
+      release(&group->address_space.lock);
+    }
+    release(&group->lock);
+    if (address_refs == 1) {
+      if (pagetable)
+        proc_freepagetable(pagetable, sz, trapframe_va, 0);
+      if (vm_lock)
+        kfree((char *)vm_lock);
+    }
+    if (trapframe)
+      kfree((void *)trapframe);
+    if (group_refs == 1) {
+      kfree((char *)group);
+    }
+  } else if (trapframe) {
+    kfree((void *)trapframe);
+  }
   p->chan = 0;
   p->killed = 0;
-  p->xstate = 0;
   resetschedproc(p);
   p->state = UNUSED;
 }
@@ -427,9 +582,8 @@ proc_pagetable(struct proc *p)
     return 0;
   }
 
-  // map the trapframe page just below the trampoline page, for
-  // trampoline.S.
-  if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
+  // Map this proc slot's supervisor-only trapframe page.
+  if (mappages(pagetable, p->trapframe_va, PGSIZE, (uint64)(p->trapframe),
                PTE_R | PTE_W) < 0) {
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
     uvmfree(pagetable, 0);
@@ -442,10 +596,12 @@ proc_pagetable(struct proc *p)
 // Free a process's page table, and free the
 // physical memory it refers to.
 void
-proc_freepagetable(pagetable_t pagetable, uint64 sz)
+proc_freepagetable(pagetable_t pagetable, uint64 sz, uint64 trapframe_va,
+                   int trapframe_mapped)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-  uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  if (trapframe_mapped)
+    uvmunmap(pagetable, trapframe_va, 1, 0);
   uvmfree(pagetable, sz);
 }
 
@@ -460,7 +616,7 @@ userinit(void)
     panic("userinit: no process");
   initproc = p;
 
-  p->cwd = namei("/");
+  p->group->cwd = namei("/");
 
   release(&p->lock);
   acquire(&scheduler_lock);
@@ -475,27 +631,449 @@ userinit(void)
 
 // Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
-int
-growproc(int n)
+static int
+growproc_locked(struct proc *p, int n)
 {
-  uint64 sz;
-  struct proc *p = myproc();
-
-  sz = p->sz;
+  uint64 sz = p->address_space->sz;
   if (n > 0) {
-    if (sz + n > TRAPFRAME) {
+    if (sz + n < sz || sz + n > TRAPFRAME_BOTTOM) {
       return -1;
     }
-    if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    if ((sz = uvmalloc(p->address_space->pagetable, sz, sz + n, PTE_W)) == 0) {
       return -1;
     }
   } else if (n < 0) {
+    acquire(&p->group->lock);
+    int multiple_threads = p->group->active_threads > 1;
+    release(&p->group->lock);
+    if (multiple_threads)
+      return -1;
     uint64 shrink_start = PGROUNDUP(sz + n);
     page_remove_range(p->pid, shrink_start, sz);
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    sz = uvmdealloc(p->address_space->pagetable, sz, sz + n);
   }
-  p->sz = sz;
+  proc_sync_address_space(p, sz, p->address_space->pagetable);
   return 0;
+}
+
+int
+growproc(int n)
+{
+  struct proc *p = myproc();
+  acquiresleep(p->address_space->vm_lock);
+  int result = growproc_locked(p, n);
+  releasesleep(p->address_space->vm_lock);
+  return result;
+}
+
+void
+proc_sync_address_space(struct proc *p, uint64 sz, pagetable_t pagetable)
+{
+  struct proc *member;
+
+  acquire(&p->group->lock);
+  acquire(&p->address_space->lock);
+  p->address_space->sz = sz;
+  p->address_space->pagetable = pagetable;
+  release(&p->address_space->lock);
+
+  for (member = p->group->threads; member; member = member->thread_next) {
+    member->sz = sz;
+    member->pagetable = pagetable;
+  }
+  release(&p->group->lock);
+}
+
+int
+proc_sbrk(int n, int lazy, uint64 *oldsz)
+{
+  struct proc *p = myproc();
+  struct address_space *as = p->address_space;
+  uint64 sz;
+  int result = 0;
+
+  acquiresleep(as->vm_lock);
+  sz = as->sz;
+  *oldsz = sz;
+  if (lazy && n >= 0) {
+    if (sz + n < sz || sz + n > TRAPFRAME_BOTTOM) {
+      result = -1;
+    } else {
+      proc_sync_address_space(p, sz + n, as->pagetable);
+    }
+  } else if (n != 0) {
+    result = growproc_locked(p, n);
+  }
+  releasesleep(as->vm_lock);
+  return result;
+}
+
+static int
+user_executable_address(pagetable_t pagetable, uint64 address)
+{
+  pte_t *pte = walk(pagetable, PGROUNDDOWN(address), 0);
+
+  return (address & 1) == 0 && pte != 0 && (*pte & PTE_V) &&
+         (*pte & PTE_U) && (*pte & PTE_X);
+}
+
+int
+kthread_create(uint64 start, uint64 arg, uint64 stack, uint64 stack_size,
+               uint64 return_to)
+{
+  struct proc *parent = myproc();
+  struct proc *np;
+  struct thread_group *group = parent->group;
+  struct address_space *as = parent->address_space;
+  uint64 stack_end, tid;
+  int priority;
+
+  if (stack_size < PGSIZE || stack + stack_size < stack ||
+      stack < PGSIZE)
+    return -1;
+  stack_end = stack + stack_size;
+  if ((stack_end & 15) != 0)
+    return -1;
+
+  acquire(&parent->lock);
+  priority = parent->priority;
+  release(&parent->lock);
+
+  tid = alloctid(group->pid);
+  if (tid == 0)
+    return -1;
+
+  np = allocproc_slot();
+  if (np == 0)
+    return -1;
+  release(&np->lock);
+
+  acquiresleep(as->vm_lock);
+  if (stack_end > as->sz || stack >= stack_end ||
+      !user_executable_address(as->pagetable, start) ||
+      !user_executable_address(as->pagetable, return_to))
+    goto error;
+
+  for (uint64 va = PGROUNDDOWN(stack); va < stack_end; va += PGSIZE) {
+    pte_t *pte = walk(as->pagetable, va, 0);
+    if (pte != 0 && (*pte & PTE_V) &&
+        (!(*pte & PTE_U) || !(*pte & PTE_W)))
+      goto error;
+  }
+
+  acquire(&group->lock);
+  if (group->resources_released ||
+      group->active_threads == ~0U ||
+      group->references == ~0U ||
+      group->address_space.references == ~0U) {
+    release(&group->lock);
+    goto error;
+  }
+  for (struct proc *member = group->threads; member;
+       member = member->thread_next) {
+    if (member->thread_active &&
+        stack < member->user_stack_end &&
+        member->user_stack_start < stack_end) {
+      release(&group->lock);
+      goto error;
+    }
+  }
+  release(&group->lock);
+
+  if (mappages(as->pagetable, np->trapframe_va, PGSIZE,
+               (uint64)np->trapframe, PTE_R | PTE_W) < 0)
+    goto error;
+  sfence_vma();
+  np->trapframe_mapped = 1;
+
+  np->pid = group->pid;
+  np->tid = tid;
+  np->group = group;
+  np->address_space = as;
+  np->pagetable = as->pagetable;
+  np->sz = as->sz;
+  np->thread_active = 1;
+  np->user_stack_start = stack;
+  np->user_stack_end = stack_end;
+  np->priority = priority;
+  safestrcpy(np->name, group->name, sizeof(np->name));
+  *(np->trapframe) = *(parent->trapframe);
+  np->trapframe->epc = start;
+  np->trapframe->sp = stack_end;
+  np->trapframe->a0 = arg;
+  np->trapframe->ra = return_to;
+  memset(&np->context, 0, sizeof(np->context));
+  np->context.ra = (uint64)forkret;
+  np->context.sp = np->kstack + PGSIZE;
+
+  acquire(&group->lock);
+  group->references++;
+  group->address_space.references++;
+  group->active_threads++;
+  struct proc **tail = &group->threads;
+  while (*tail)
+    tail = &(*tail)->thread_next;
+  *tail = np;
+  release(&group->lock);
+
+  acquire(&wait_lock);
+  np->parent_group = group->parent_group;
+  release(&wait_lock);
+  releasesleep(as->vm_lock);
+
+  acquire(&scheduler_lock);
+  acquire(&np->lock);
+  markrunnable(np);
+  release(&np->lock);
+  release(&scheduler_lock);
+  return (int)tid;
+
+error:
+  releasesleep(as->vm_lock);
+  acquire(&np->lock);
+  freeproc(np);
+  release(&np->lock);
+  return -1;
+}
+
+int
+kthread_join(int tid, uint64 retval_addr)
+{
+  struct proc *caller = myproc();
+  struct thread_group *group = caller->group;
+  struct proc *target = 0;
+  uint64 retval;
+
+  if (tid <= 0)
+    return -1;
+
+  acquire(&group->lock);
+  for (struct proc *member = group->threads; member;
+       member = member->thread_next) {
+    if (member->tid == (uint64)tid) {
+      target = member;
+      break;
+    }
+  }
+  if (target == 0 || target == caller || target->join_claimed) {
+    release(&group->lock);
+    return -1;
+  }
+  target->join_claimed = 1;
+  release(&group->lock);
+
+  for (;;) {
+    acquire(&group->lock);
+    acquire(&target->lock);
+    if (target->group != group || !target->join_claimed)
+      panic("thread join target lost");
+    if (target->state == ZOMBIE) {
+      retval = target->exit_value;
+      release(&target->lock);
+      release(&group->lock);
+      break;
+    }
+    release(&target->lock);
+    if (killed(caller)) {
+      target->join_claimed = 0;
+      release(&group->lock);
+      return -1;
+    }
+    sleep_prepare(target);
+    release(&group->lock);
+    sleep();
+  }
+
+  if (retval_addr != 0 &&
+      copyout(caller->address_space->pagetable, caller->address_space->sz,
+              retval_addr, (char *)&retval, sizeof(retval)) < 0) {
+    acquire(&group->lock);
+    target->join_claimed = 0;
+    release(&group->lock);
+    return -1;
+  }
+
+  acquiresleep(group->address_space.vm_lock);
+  acquire(&wait_lock);
+  acquire(&group->lock);
+  acquire(&target->lock);
+  if (target->group != group || target->state != ZOMBIE ||
+      !target->join_claimed)
+    panic("thread join state changed");
+
+  struct sched_proc_stats *joined = &group->joined_stats;
+  struct sched_proc_stats *exited = &target->sched_stats;
+  if (exited->arrival_set &&
+      (!joined->arrival_set || exited->arrival_time < joined->arrival_time)) {
+    joined->arrival_time = exited->arrival_time;
+    joined->arrival_set = 1;
+  }
+  if (exited->started &&
+      (!joined->started ||
+       exited->first_execution_time < joined->first_execution_time)) {
+    joined->first_execution_time = exited->first_execution_time;
+    joined->started = 1;
+  }
+  if (exited->completion_time > joined->completion_time)
+    joined->completion_time = exited->completion_time;
+  joined->cpu_execution_time = sched_sat_add(
+      joined->cpu_execution_time, exited->cpu_execution_time);
+  joined->waiting_time =
+      sched_sat_add(joined->waiting_time, exited->waiting_time);
+  joined->context_switch_count = sched_sat_add(
+      joined->context_switch_count, exited->context_switch_count);
+
+  if (target == group->leader)
+    group->leader = caller;
+  struct proc **link = &group->threads;
+  while (*link && *link != target)
+    link = &(*link)->thread_next;
+  if (*link != target)
+    panic("thread join member missing");
+  *link = target->thread_next;
+  target->thread_next = 0;
+  release(&target->lock);
+  release(&group->lock);
+
+  acquire(&target->lock);
+  freeproc(target);
+  release(&target->lock);
+  release(&wait_lock);
+  releasesleep(group->address_space.vm_lock);
+  return 0;
+}
+
+static struct thread_mutex_entry *
+find_thread_mutex_locked(int handle, struct thread_group *group)
+{
+  for (int i = 0; i < NTHREAD_MUTEX; i++) {
+    struct thread_mutex_entry *entry = &thread_mutexes[i];
+    if (entry->in_use && entry->handle == handle &&
+        entry->group == group)
+      return entry;
+  }
+  return 0;
+}
+
+int
+kthread_mutex_init(uint64 mutex_addr)
+{
+  struct proc *p = myproc();
+  struct thread_mutex_entry *entry = 0;
+  int handle;
+
+  acquire(&thread_mutex_lock);
+  for (int i = 0; i < NTHREAD_MUTEX; i++) {
+    if (!thread_mutexes[i].in_use) {
+      entry = &thread_mutexes[i];
+      break;
+    }
+  }
+  if (entry == 0 || next_mutex_handle > 0x7fffffffULL) {
+    release(&thread_mutex_lock);
+    return -1;
+  }
+
+  handle = (int)next_mutex_handle++;
+  entry->handle = handle;
+  entry->group = p->group;
+  entry->owner_tid = 0;
+  entry->locked = 0;
+  entry->in_use = 1;
+  release(&thread_mutex_lock);
+
+  if (copyout(p->address_space->pagetable, p->address_space->sz,
+              mutex_addr, (char *)&handle, sizeof(handle)) < 0) {
+    acquire(&thread_mutex_lock);
+    if (entry->in_use && entry->handle == handle &&
+        entry->group == p->group) {
+      entry->in_use = 0;
+      entry->handle = 0;
+      entry->group = 0;
+      entry->owner_tid = 0;
+      entry->locked = 0;
+    }
+    release(&thread_mutex_lock);
+    return -1;
+  }
+  return 0;
+}
+
+int
+kthread_mutex_lock(uint64 mutex_addr)
+{
+  struct proc *p = myproc();
+  struct thread_mutex_entry *entry;
+  int handle;
+
+  if (copyin(p->address_space->pagetable, p->address_space->sz,
+             (char *)&handle, mutex_addr, sizeof(handle)) < 0)
+    return -1;
+
+  for (;;) {
+    acquire(&thread_mutex_lock);
+    entry = find_thread_mutex_locked(handle, p->group);
+    if (entry == 0) {
+      release(&thread_mutex_lock);
+      return -1;
+    }
+    if (!entry->locked) {
+      entry->locked = 1;
+      entry->owner_tid = p->tid;
+      release(&thread_mutex_lock);
+      return 0;
+    }
+    if (entry->owner_tid == p->tid || killed(p)) {
+      release(&thread_mutex_lock);
+      return -1;
+    }
+
+    sleep_prepare(entry);
+    release(&thread_mutex_lock);
+    sleep();
+  }
+}
+
+int
+kthread_mutex_unlock(uint64 mutex_addr)
+{
+  struct proc *p = myproc();
+  struct thread_mutex_entry *entry;
+  int handle;
+
+  if (copyin(p->address_space->pagetable, p->address_space->sz,
+             (char *)&handle, mutex_addr, sizeof(handle)) < 0)
+    return -1;
+
+  acquire(&thread_mutex_lock);
+  entry = find_thread_mutex_locked(handle, p->group);
+  if (entry == 0 || !entry->locked || entry->owner_tid != p->tid) {
+    release(&thread_mutex_lock);
+    return -1;
+  }
+  entry->locked = 0;
+  entry->owner_tid = 0;
+  release(&thread_mutex_lock);
+
+  wakeup(entry);
+  return 0;
+}
+
+void
+kthread_mutex_group_cleanup(struct thread_group *group)
+{
+  acquire(&thread_mutex_lock);
+  for (int i = 0; i < NTHREAD_MUTEX; i++) {
+    struct thread_mutex_entry *entry = &thread_mutexes[i];
+    if (entry->in_use && entry->group == group) {
+      entry->in_use = 0;
+      entry->handle = 0;
+      entry->group = 0;
+      entry->owner_tid = 0;
+      entry->locked = 0;
+    }
+  }
+  release(&thread_mutex_lock);
 }
 
 // Create a new process, copying the parent.
@@ -506,6 +1084,12 @@ kfork(void)
   int i, pid, priority;
   struct proc *np;
   struct proc *p = myproc();
+
+  acquire(&p->group->lock);
+  int multiple_threads = p->group->active_threads > 1;
+  release(&p->group->lock);
+  if (multiple_threads)
+    return -1;
 
   acquire(&p->lock);
   priority = p->priority;
@@ -525,16 +1109,34 @@ kfork(void)
   release(&np->lock);
 
   // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz,
-              p->pid, np->pid) < 0) {
+  acquiresleep(p->address_space->vm_lock);
+  int copy_failed =
+      uvmcopy(p->address_space->pagetable, np->pagetable,
+              p->address_space->sz, p->pid, np->pid) < 0;
+  releasesleep(p->address_space->vm_lock);
+  if (copy_failed) {
+    page_remove_process(np->pid);
     acquire(&np->lock);
     freeproc(np);
     release(&np->lock);
     return -1;
   }
 
+  // Copy process-wide resources into the child's independent group.
+  acquire(&p->group->lock);
+  for (i = 0; i < NOFILE; i++)
+    if (p->group->ofile[i])
+      np->group->ofile[i] = filedup(p->group->ofile[i]);
+  np->group->cwd = idup(p->group->cwd);
+  safestrcpy(np->group->name, p->group->name, sizeof(np->group->name));
+  safestrcpy(np->name, p->name, sizeof(np->name));
+  release(&p->group->lock);
+
   acquire(&np->lock);
-  np->sz = p->sz;
+  np->sz = p->address_space->sz;
+  np->address_space->sz = np->sz;
+  np->user_stack_start = p->user_stack_start;
+  np->user_stack_end = p->user_stack_end;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -543,20 +1145,13 @@ kfork(void)
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // increment reference counts on open file descriptors.
-  for (i = 0; i < NOFILE; i++)
-    if (p->ofile[i])
-      np->ofile[i] = filedup(p->ofile[i]);
-  np->cwd = idup(p->cwd);
-
-  safestrcpy(np->name, p->name, sizeof(p->name));
-
   pid = np->pid;
 
   release(&np->lock);
 
   acquire(&wait_lock);
-  np->parent = p;
+  np->group->parent_group = p->group;
+  np->parent_group = p->group;
   release(&wait_lock);
 
   acquire(&scheduler_lock);
@@ -571,65 +1166,98 @@ kfork(void)
   return pid;
 }
 
-// Pass p's abandoned children to init.
+// Pass group's abandoned children to init.
 // Caller must hold wait_lock.
 void
-reparent(struct proc *p)
+reparent(struct thread_group *group)
 {
   struct proc *pp;
 
   for (pp = proc; pp < &proc[NPROC]; pp++) {
-    if (pp->parent == p) {
-      pp->parent = initproc;
-      wakeup(initproc);
+    if (pp->parent_group == group) {
+      pp->parent_group = initproc->group;
+      if (pp->group)
+        pp->group->parent_group = initproc->group;
+      wakeup(initproc->group);
     }
   }
 }
 
-// Exit the current process.  Does not return.
-// An exited process remains in the zombie state
-// until its parent calls wait().
-void
-kexit(int status)
+static void
+proc_exit(int status, uint64 retval)
 {
   struct proc *p = myproc();
+  struct thread_group *group = p->group;
+  struct file *ofile[NOFILE];
+  struct inode *cwd = 0;
+  int release_resources = 0;
 
   if (p == initproc)
     panic("init exiting");
 
-  // Close all open files.
-  for (int fd = 0; fd < NOFILE; fd++) {
-    if (p->ofile[fd]) {
-      struct file *f = p->ofile[fd];
-      fileclose(f);
-      p->ofile[fd] = 0;
+  acquire(&group->lock);
+  acquire(&p->lock);
+  p->exit_value = retval;
+  if (p->thread_active) {
+    if (group->active_threads == 0)
+      panic("thread count underflow");
+    group->active_threads--;
+    p->thread_active = 0;
+    if (group->active_threads == 0) {
+      if (!group->exit_requested)
+        group->exit_status = status;
+      if (!group->resources_released) {
+        group->resources_released = 1;
+        for (int fd = 0; fd < NOFILE; fd++) {
+          ofile[fd] = group->ofile[fd];
+          group->ofile[fd] = 0;
+        }
+        cwd = group->cwd;
+        group->cwd = 0;
+        release_resources = 1;
+      }
+    }
+  }
+  release(&p->lock);
+  release(&group->lock);
+
+  if (release_resources) {
+    kthread_mutex_group_cleanup(group);
+    page_remove_process(group->pid);
+    for (int fd = 0; fd < NOFILE; fd++)
+      if (ofile[fd])
+        fileclose(ofile[fd]);
+
+    if (cwd) {
+      begin_op();
+      iput(cwd);
+      end_op();
     }
   }
 
-  begin_op();
-  iput(p->cwd);
-  end_op();
-  p->cwd = 0;
-
   acquire(&wait_lock);
 
-  // Give any children to init.
-  reparent(p);
+  if (release_resources)
+    reparent(group);
 
-  // Parent might be sleeping in wait().
-  wakeup(p->parent);
-
+  acquire(&group->lock);
   acquire(&p->lock);
 
-  p->xstate = status;
   p->sched_stats.completion_time = r_time();
   if (p->sched_stats.arrival_set)
     p->sched_stats.turnaround_time =
         p->sched_stats.completion_time - p->sched_stats.arrival_time;
   p->state = ZOMBIE;
-  acquire(&procstats_lock);
-  completed_processes++;
-  release(&procstats_lock);
+  release(&p->lock);
+  release(&group->lock);
+  if (release_resources) {
+    acquire(&procstats_lock);
+    completed_processes++;
+    release(&procstats_lock);
+    wakeup(group->parent_group);
+  }
+  wakeup(p);
+  acquire(&p->lock);
   release(&wait_lock);
 
   // Jump into the scheduler, never to return.
@@ -637,73 +1265,243 @@ kexit(int status)
   panic("zombie exit");
 }
 
+// Wake and terminate other contexts before the group releases shared resources.
+static void
+terminate_siblings(struct proc *caller, struct thread_group *group)
+{
+  acquire(&scheduler_lock);
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p != caller && p->group == group && p->state != UNUSED &&
+        p->state != ZOMBIE) {
+      p->killed = 1;
+      if (p->state == SLEEPING) {
+        p->chan = 0;
+        markrunnable(p);
+      }
+    }
+    release(&p->lock);
+  }
+  release(&scheduler_lock);
+}
+
+// Exit the current process.  Does not return.
+void
+kexit(int status)
+{
+  struct proc *p = myproc();
+  struct thread_group *group = p->group;
+
+  acquire(&group->lock);
+  if (!group->exit_requested) {
+    group->exit_requested = 1;
+    group->exit_status = status;
+  }
+  release(&group->lock);
+
+  terminate_siblings(p, group);
+  proc_exit(status, (uint64)status);
+}
+
+void
+kthread_exit(uint64 retval)
+{
+  proc_exit(0, retval);
+}
+
+static int
+kwait_pin_range(int pid, uint64 addr, uint64 len, uint64 *pinned_pages,
+                int pinned_count)
+{
+  uint64 end;
+
+  if (addr == 0 || len == 0 || addr + len - 1 < addr)
+    return pinned_count;
+  end = PGROUNDDOWN(addr + len - 1);
+  for (uint64 va = PGROUNDDOWN(addr);; va += PGSIZE) {
+    if (page_pin(pid, va) == 0)
+      pinned_pages[pinned_count++] = va;
+    if (va == end)
+      break;
+  }
+  return pinned_count;
+}
+
+static void
+kwait_unpin_pages(int pid, uint64 *pinned_pages, int pinned_count)
+{
+  for (int i = 0; i < pinned_count; i++)
+    page_unpin(pid, pinned_pages[i]);
+}
+
 // Wait for a child to exit, optionally copying its scheduling metrics before
 // the zombie slot is released.
 static int
 kwait_internal(uint64 addr, uint64 metrics_addr)
 {
-  struct proc *pp;
-  int havekids, pid, xstate;
+  struct proc *pp, *leader;
+  struct proc *members[NPROC];
+  struct thread_group *group, *parent;
+  struct sched_proc_stats joined_stats;
+  int havekids, pid, xstate, member_count, group_active;
   struct sched_metrics metrics;
   struct proc *p = myproc();
+  uint64 pinned_pages[4];
+  int pinned_count = 0;
 
+  parent = p->group;
+  pinned_count = kwait_pin_range(parent->pid, addr, sizeof(xstate),
+                                 pinned_pages, pinned_count);
+  pinned_count = kwait_pin_range(parent->pid, metrics_addr, sizeof(metrics),
+                                 pinned_pages, pinned_count);
   acquire(&wait_lock);
 
   for (;;) {
 rescan:
-    // Scan through table looking for exited children.
     havekids = 0;
     for (pp = proc; pp < &proc[NPROC]; pp++) {
-      if (pp->parent == p) {
-        // make sure the child isn't still in exit() or swtch().
+      if (pp->parent_group == parent) {
         acquire(&pp->lock);
-
         havekids = 1;
         if (pp->state == ZOMBIE) {
-          // Snapshot everything needed before dropping the locks. The
-          // destination may be swapped out, so copyout may block.
-          pid = pp->pid;
-          xstate = pp->xstate;
+          group = pp->group;
+          release(&pp->lock);
+
+          acquire(&group->lock);
+          group_active = group->active_threads;
+          pid = group->pid;
+          xstate = group->exit_status;
+          leader = group->leader;
+          joined_stats = group->joined_stats;
+          member_count = 0;
+          for (struct proc *member = group->threads; member;
+               member = member->thread_next) {
+            if (member_count == NPROC)
+              panic("thread group too large");
+            members[member_count++] = member;
+          }
+          release(&group->lock);
+
+          if (group_active != 0)
+            continue;
+
+          int all_zombie = 1;
+          for (int i = 0; i < member_count; i++) {
+            acquire(&members[i]->lock);
+            if (members[i]->state != ZOMBIE)
+              all_zombie = 0;
+            release(&members[i]->lock);
+          }
+          if (!all_zombie)
+            continue;
+
           if (metrics_addr != 0) {
-            metrics.arrival_time = pp->sched_stats.arrival_time;
+            memset(&metrics, 0, sizeof(metrics));
+            metrics.arrival_time =
+                joined_stats.arrival_set ? joined_stats.arrival_time : ~0ULL;
             metrics.first_execution_time =
-                pp->sched_stats.first_execution_time;
-            metrics.completion_time = pp->sched_stats.completion_time;
-            metrics.cpu_execution_time =
-                pp->sched_stats.cpu_execution_time;
-            metrics.waiting_time = pp->sched_stats.waiting_time;
-            metrics.response_time = pp->sched_stats.response_time;
-            metrics.turnaround_time = pp->sched_stats.turnaround_time;
+                joined_stats.started ? joined_stats.first_execution_time
+                                     : ~0ULL;
+            metrics.completion_time = joined_stats.completion_time;
+            metrics.cpu_execution_time = joined_stats.cpu_execution_time;
+            metrics.waiting_time = joined_stats.waiting_time;
             metrics.context_switch_count =
-                pp->sched_stats.context_switch_count;
+                joined_stats.context_switch_count;
+            acquire(&leader->lock);
+            if (leader->sched_stats.arrival_set &&
+                leader->sched_stats.arrival_time < metrics.arrival_time)
+              metrics.arrival_time = leader->sched_stats.arrival_time;
+            release(&leader->lock);
+            for (int i = 0; i < member_count; i++) {
+              struct proc *member = members[i];
+              acquire(&member->lock);
+              if (member->sched_stats.arrival_set &&
+                  member->sched_stats.arrival_time < metrics.arrival_time)
+                metrics.arrival_time = member->sched_stats.arrival_time;
+              if (member->sched_stats.started &&
+                  member->sched_stats.first_execution_time <
+                      metrics.first_execution_time)
+                metrics.first_execution_time =
+                    member->sched_stats.first_execution_time;
+              if (member->sched_stats.completion_time >
+                  metrics.completion_time)
+                metrics.completion_time =
+                    member->sched_stats.completion_time;
+              metrics.cpu_execution_time = sched_sat_add(
+                  metrics.cpu_execution_time,
+                  member->sched_stats.cpu_execution_time);
+              metrics.waiting_time = sched_sat_add(
+                  metrics.waiting_time, member->sched_stats.waiting_time);
+              metrics.context_switch_count = sched_sat_add(
+                  metrics.context_switch_count,
+                  member->sched_stats.context_switch_count);
+              release(&member->lock);
+            }
+            if (metrics.arrival_time == ~0ULL)
+              metrics.arrival_time = 0;
+            if (metrics.first_execution_time == ~0ULL)
+              metrics.first_execution_time = 0;
+            metrics.response_time =
+                metrics.first_execution_time >= metrics.arrival_time
+                    ? metrics.first_execution_time - metrics.arrival_time
+                    : 0;
+            metrics.turnaround_time =
+                metrics.completion_time >= metrics.arrival_time
+                    ? metrics.completion_time - metrics.arrival_time
+                    : 0;
           }
 
-          release(&pp->lock);
           release(&wait_lock);
-
           if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&xstate,
-                      sizeof(xstate)) < 0)
+              copyout(parent->address_space.pagetable,
+                      parent->address_space.sz, addr, (char *)&xstate,
+                      sizeof(xstate)) < 0) {
+            kwait_unpin_pages(parent->pid, pinned_pages, pinned_count);
             return -1;
+          }
           if (metrics_addr != 0 &&
-              copyout(p->pagetable, p->sz, metrics_addr,
-                      (char *)&metrics, sizeof(metrics)) < 0)
+              copyout(parent->address_space.pagetable,
+                      parent->address_space.sz, metrics_addr,
+                      (char *)&metrics, sizeof(metrics)) < 0) {
+            kwait_unpin_pages(parent->pid, pinned_pages, pinned_count);
             return -1;
+          }
 
-          // Reacquire and validate before reaping. The process-table slot
-          // remains allocated while unlocked, and validation protects
-          // against a changed parent or a concurrently reaped child.
           acquire(&wait_lock);
           acquire(&pp->lock);
-          if (pp->pid != pid || pp->parent != p ||
-              pp->state != ZOMBIE) {
+          if (pp->pid != pid || pp->parent_group != parent ||
+              pp->state != ZOMBIE || pp->group != group) {
             release(&pp->lock);
             goto rescan;
           }
-          pp->parent = 0;
-          freeproc(pp);
           release(&pp->lock);
+
+          acquire(&group->lock);
+          if (group->active_threads != 0) {
+            release(&group->lock);
+            goto rescan;
+          }
+          member_count = 0;
+          for (struct proc *member = group->threads; member;
+               member = member->thread_next) {
+            if (member_count == NPROC)
+              panic("thread group too large");
+            members[member_count++] = member;
+          }
+          group->threads = 0;
+          release(&group->lock);
+
+          for (int i = 0; i < member_count; i++) {
+            struct proc *member = members[i];
+            acquire(&member->lock);
+            if (member->state != ZOMBIE || member->group != group)
+              panic("reaping active thread");
+            member->thread_next = 0;
+            freeproc(member);
+            release(&member->lock);
+          }
           release(&wait_lock);
+          kwait_unpin_pages(parent->pid, pinned_pages, pinned_count);
           return pid;
         }
         release(&pp->lock);
@@ -713,11 +1511,12 @@ rescan:
     // No point waiting if we don't have any children.
     if (!havekids || killed(p)) {
       release(&wait_lock);
+      kwait_unpin_pages(parent->pid, pinned_pages, pinned_count);
       return -1;
     }
 
     // Wait for a child to exit.
-    sleep_prepare(p); //DOC: wait-sleep
+    sleep_prepare(parent); //DOC: wait-sleep
     release(&wait_lock);
     sleep();
     acquire(&wait_lock);
@@ -783,7 +1582,8 @@ kschedstats(int operation, int algorithm, uint64 stats_addr)
 
   p = myproc();
   if (p == 0 ||
-      copyout(p->pagetable, p->sz, stats_addr, (char *)&stats,
+      copyout(p->address_space->pagetable, p->address_space->sz,
+              stats_addr, (char *)&stats,
               sizeof(stats)) < 0)
     return -1;
   return 0;
@@ -1009,7 +1809,7 @@ forkret(void)
 
   // return to user space, mimicing usertrap()'s return.
   prepare_return();
-  uint64 satp = MAKE_SATP(p->pagetable);
+  uint64 satp = MAKE_SATP(p->address_space->pagetable);
   uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
   ((void (*)(uint64))trampoline_userret)(satp);
 }
@@ -1036,9 +1836,11 @@ sleep(void)
   struct proc *p = myproc();
 
   acquire(&p->lock);
-  if (p->chan != 0) {
+  if (p->chan != 0 && !p->killed) {
     p->state = SLEEPING;
     sched();
+  } else if (p->killed) {
+    p->chan = 0;
   }
   release(&p->lock);
 }
@@ -1075,6 +1877,7 @@ int
 kkill(int pid)
 {
   struct proc *p;
+  int found = 0;
 
   if (pid == 0)
     return -1;
@@ -1082,20 +1885,18 @@ kkill(int pid)
   acquire(&scheduler_lock);
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->pid == pid) {
+    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
       p->killed = 1;
+      found = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         markrunnable(p);
       }
-      release(&p->lock);
-      release(&scheduler_lock);
-      return 0;
     }
     release(&p->lock);
   }
   release(&scheduler_lock);
-  return -1;
+  return found ? 0 : -1;
 }
 
 void
@@ -1125,7 +1926,8 @@ either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 {
   struct proc *p = myproc();
   if (user_dst) {
-    return copyout(p->pagetable, p->sz, dst, src, len);
+    return copyout(p->address_space->pagetable,
+                   p->address_space->sz, dst, src, len);
   } else {
     memmove((char *)dst, src, len);
     return 0;
@@ -1140,7 +1942,8 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 {
   struct proc *p = myproc();
   if (user_src) {
-    return copyin(p->pagetable, p->sz, dst, src, len);
+    return copyin(p->address_space->pagetable,
+                  p->address_space->sz, dst, src, len);
   } else {
     memmove(dst, (char *)src, len);
     return 0;

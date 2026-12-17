@@ -1,7 +1,7 @@
 #ifndef _SYSINFO_H_
 #define _SYSINFO_H_
 
-#define NSYSCALL 28
+#define NSYSCALL 35
 
 struct sysinfo {
   uint64 uptime;

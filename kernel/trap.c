@@ -69,7 +69,8 @@ usertrap(void)
   } else if ((which_dev = devintr()) != 0) {
     // ok
   } else if ((r_scause() == 15 || r_scause() == 13) &&
-             vmfault(p->pagetable, p->sz, r_stval(),
+             vmfault(p->address_space->pagetable,
+                     p->address_space->sz, r_stval(),
                      (r_scause() == 13) ? 1 : 0) != 0) {
     // page fault on lazily-allocated page
   } else if (r_scause() == 12) {
@@ -92,7 +93,7 @@ usertrap(void)
   prepare_return();
 
   // the user page table to switch to, for trampoline.S
-  uint64 satp = MAKE_SATP(p->pagetable);
+  uint64 satp = MAKE_SATP(p->address_space->pagetable);
 
   // return to trampoline.S; satp value in a0.
   return satp;
@@ -121,6 +122,7 @@ prepare_return(void)
   p->trapframe->kernel_sp = p->kstack + PGSIZE; // process's kernel stack
   p->trapframe->kernel_trap = (uint64)usertrap;
   p->trapframe->kernel_hartid = r_tp(); // hartid for cpuid()
+  w_sscratch(p->trapframe_va);
 
   // set up the registers that trampoline.S's sret will use
   // to get to user space.

@@ -23,9 +23,17 @@ argfd(int n, int *pfd, struct file **pf)
 {
   int fd;
   struct file *f;
+  struct proc *p = myproc();
 
   argint(n, &fd);
-  if (fd < 0 || fd >= NOFILE || (f = myproc()->ofile[fd]) == 0)
+  if (fd < 0 || fd >= NOFILE)
+    return -1;
+  acquire(&p->group->lock);
+  f = p->group->ofile[fd];
+  if (f)
+    filedup(f);
+  release(&p->group->lock);
+  if (f == 0)
     return -1;
   if (pfd)
     *pfd = fd;
@@ -42,13 +50,59 @@ fdalloc(struct file *f)
   int fd;
   struct proc *p = myproc();
 
+  acquire(&p->group->lock);
   for (fd = 0; fd < NOFILE; fd++) {
-    if (p->ofile[fd] == 0) {
-      p->ofile[fd] = f;
+    if (p->group->ofile[fd] == 0) {
+      p->group->ofile[fd] = f;
+      release(&p->group->lock);
       return fd;
     }
   }
+  release(&p->group->lock);
   return -1;
+}
+
+static int
+fdalloc_pair(struct proc *p, struct file *f0, struct file *f1,
+             int *fd0, int *fd1)
+{
+  int first = -1;
+  int second = -1;
+
+  acquire(&p->group->lock);
+  for (int fd = 0; fd < NOFILE; fd++) {
+    if (p->group->ofile[fd] == 0) {
+      if (first < 0)
+        first = fd;
+      else {
+        second = fd;
+        break;
+      }
+    }
+  }
+  if (second >= 0) {
+    p->group->ofile[first] = f0;
+    p->group->ofile[second] = f1;
+    *fd0 = first;
+    *fd1 = second;
+  }
+  release(&p->group->lock);
+  return second >= 0 ? 0 : -1;
+}
+
+static struct file *
+fdremove(struct proc *p, int fd, struct file *expected)
+{
+  struct file *f = 0;
+
+  acquire(&p->group->lock);
+  if (fd >= 0 && fd < NOFILE &&
+      (expected == 0 || p->group->ofile[fd] == expected)) {
+    f = p->group->ofile[fd];
+    p->group->ofile[fd] = 0;
+  }
+  release(&p->group->lock);
+  return f;
 }
 
 uint64
@@ -59,9 +113,10 @@ sys_dup(void)
 
   if (argfd(0, 0, &f) < 0)
     return -1;
-  if ((fd = fdalloc(f)) < 0)
+  if ((fd = fdalloc(f)) < 0) {
+    fileclose(f);
     return -1;
-  filedup(f);
+  }
   return fd;
 }
 
@@ -76,7 +131,9 @@ sys_read(void)
   argint(2, &n);
   if (argfd(0, 0, &f) < 0)
     return -1;
-  return fileread(f, p, n);
+  n = fileread(f, p, n);
+  fileclose(f);
+  return n;
 }
 
 uint64
@@ -91,18 +148,23 @@ sys_write(void)
   if (argfd(0, 0, &f) < 0)
     return -1;
 
-  return filewrite(f, p, n);
+  n = filewrite(f, p, n);
+  fileclose(f);
+  return n;
 }
 
 uint64
 sys_close(void)
 {
   int fd;
+  struct proc *p = myproc();
   struct file *f;
 
-  if (argfd(0, &fd, &f) < 0)
+  argint(0, &fd);
+  if (fd < 0 || fd >= NOFILE)
     return -1;
-  myproc()->ofile[fd] = 0;
+  if ((f = fdremove(p, fd, 0)) == 0)
+    return -1;
   fileclose(f);
   return 0;
 }
@@ -116,7 +178,9 @@ sys_fstat(void)
   argaddr(1, &st);
   if (argfd(0, 0, &f) < 0)
     return -1;
-  return filestat(f, st);
+  int result = filestat(f, st);
+  fileclose(f);
+  return result;
 }
 
 // Create the path new as a link to the same inode as old.
@@ -434,7 +498,7 @@ uint64
 sys_chdir(void)
 {
   char path[MAXPATH];
-  struct inode *ip;
+  struct inode *ip, *oldcwd;
   struct proc *p = myproc();
 
   begin_op();
@@ -449,9 +513,12 @@ sys_chdir(void)
     return -1;
   }
   iunlock(ip);
-  iput(p->cwd);
+  acquire(&p->group->lock);
+  oldcwd = p->group->cwd;
+  p->group->cwd = ip;
+  release(&p->group->lock);
+  iput(oldcwd);
   end_op();
-  p->cwd = ip;
   return 0;
 }
 
@@ -509,21 +576,22 @@ sys_pipe(void)
   argaddr(0, &fdarray);
   if (pipealloc(&rf, &wf) < 0)
     return -1;
-  fd0 = -1;
-  if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
-    if (fd0 >= 0)
-      p->ofile[fd0] = 0;
+  if (fdalloc_pair(p, rf, wf, &fd0, &fd1) < 0) {
     fileclose(rf);
     fileclose(wf);
     return -1;
   }
-  if (copyout(p->pagetable, p->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
-      copyout(p->pagetable, p->sz, fdarray + sizeof(fd0), (char *)&fd1,
+  if (copyout(p->address_space->pagetable, p->address_space->sz,
+              fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
+      copyout(p->address_space->pagetable, p->address_space->sz,
+              fdarray + sizeof(fd0), (char *)&fd1,
               sizeof(fd1)) < 0) {
-    p->ofile[fd0] = 0;
-    p->ofile[fd1] = 0;
-    fileclose(rf);
-    fileclose(wf);
+    struct file *owned0 = fdremove(p, fd0, rf);
+    struct file *owned1 = fdremove(p, fd1, wf);
+    if (owned0)
+      fileclose(owned0);
+    if (owned1)
+      fileclose(owned1);
     return -1;
   }
   return 0;

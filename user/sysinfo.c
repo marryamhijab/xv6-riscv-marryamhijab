@@ -13,6 +13,13 @@ static char *syscall_names[] = {
   [25] = "schedwait",
   [26] = "schedstats",
   [27] = "pagectl",
+  [28] = "clone",
+  [29] = "thread_self",
+  [30] = "thread_exit",
+  [31] = "thread_join",
+  [32] = "thread_mutex_init",
+  [33] = "thread_mutex_lock",
+  [34] = "thread_mutex_unlock",
 };
 
 int

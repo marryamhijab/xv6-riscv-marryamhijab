@@ -13,10 +13,12 @@ int
 fetchaddr(uint64 addr, uint64 *ip)
 {
   struct proc *p = myproc();
-  if (addr >= p->sz ||
-      addr + sizeof(uint64) > p->sz) // both tests needed, in case of overflow
+  if (addr >= p->address_space->sz ||
+      addr + sizeof(uint64) >
+          p->address_space->sz) // both tests needed, in case of overflow
     return -1;
-  if (copyin(p->pagetable, p->sz, (char *)ip, addr, sizeof(*ip)) != 0)
+  if (copyin(p->address_space->pagetable, p->address_space->sz,
+             (char *)ip, addr, sizeof(*ip)) != 0)
     return -1;
   return 0;
 }
@@ -27,7 +29,8 @@ int
 fetchstr(uint64 addr, char *buf, int max)
 {
   struct proc *p = myproc();
-  if (copyinstr(p->pagetable, p->sz, buf, addr, max) < 0)
+  if (copyinstr(p->address_space->pagetable, p->address_space->sz,
+                buf, addr, max) < 0)
     return -1;
   return strlen(buf);
 }
@@ -109,6 +112,13 @@ extern uint64 sys_schedctl(void);
 extern uint64 sys_schedwait(void);
 extern uint64 sys_schedstats(void);
 extern uint64 sys_pagectl(void);
+extern uint64 sys_clone(void);
+extern uint64 sys_thread_self(void);
+extern uint64 sys_thread_exit(void);
+extern uint64 sys_thread_join(void);
+extern uint64 sys_thread_mutex_init(void);
+extern uint64 sys_thread_mutex_lock(void);
+extern uint64 sys_thread_mutex_unlock(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -141,6 +151,13 @@ static uint64 (*syscalls[])(void) = {
   [SYS_schedwait] = sys_schedwait,
   [SYS_schedstats] = sys_schedstats,
   [SYS_pagectl] = sys_pagectl,
+  [SYS_clone] = sys_clone,
+  [SYS_thread_self] = sys_thread_self,
+  [SYS_thread_exit] = sys_thread_exit,
+  [SYS_thread_join] = sys_thread_join,
+  [SYS_thread_mutex_init] = sys_thread_mutex_init,
+  [SYS_thread_mutex_lock] = sys_thread_mutex_lock,
+  [SYS_thread_mutex_unlock] = sys_thread_mutex_unlock,
   // clang-format on
 };
 

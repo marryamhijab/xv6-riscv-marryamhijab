@@ -101,7 +101,8 @@ pipewrite(struct pipe *pi, uint64 addr, int n)
     }
     release(&pi->lock);
 
-    if (copyin(pr->pagetable, pr->sz, &ch, addr + i, 1) == -1) {
+    if (copyin(pr->address_space->pagetable, pr->address_space->sz,
+               &ch, addr + i, 1) == -1) {
       if (i == 0)
         i = -1;
       break;
@@ -162,7 +163,8 @@ piperead(struct pipe *pi, uint64 addr, int n)
     // The byte is consumed before copyout so another reader cannot take it.
     // If copyout fails, this byte remains consumed, as the reservation
     // cannot safely be rolled back in the presence of concurrent readers.
-    if (copyout(pr->pagetable, pr->sz, addr + i, &ch, 1) == -1) {
+    if (copyout(pr->address_space->pagetable, pr->address_space->sz,
+                addr + i, &ch, 1) == -1) {
       if (i == 0)
         i = -1;
       return i;

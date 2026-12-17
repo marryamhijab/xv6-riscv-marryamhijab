@@ -58,6 +58,7 @@
 //   fixed-size stack
 //   expandable heap
 //   ...
-//   TRAPFRAME (p->trapframe, used by the trampoline)
+//   per-proc-slot trapframe pages (supervisor-only)
 //   TRAMPOLINE (the same page as in the kernel)
-#define TRAPFRAME (TRAMPOLINE - PGSIZE)
+#define TRAPFRAME         (TRAMPOLINE - PGSIZE)
+#define TRAPFRAME_BOTTOM  (TRAMPOLINE - NPROC * PGSIZE)

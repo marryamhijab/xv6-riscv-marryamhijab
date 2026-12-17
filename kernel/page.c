@@ -76,12 +76,60 @@ page_find_frame_locked(uint64 pa)
 }
 
 static int
+page_waiting_locked(struct replacement_page *page, int pid, uint64 start,
+                    uint64 end)
+{
+  return page->state != PAGE_FREE && page->pid == pid &&
+         page->va >= start && page->va < end &&
+         (page->state == PAGE_EVICTING ||
+          page->state == PAGE_LOADING || page->active_users != 0);
+}
+
+static void
+page_wait_for_change(struct replacement_page *page, int pid, uint64 start,
+                     uint64 end)
+{
+  sleep_prepare(page);
+  acquire(&pagetracker.lock);
+  int waiting = page_waiting_locked(page, pid, start, end);
+  release(&pagetracker.lock);
+  if (!waiting)
+    wakeup(page);
+  sleep();
+}
+
+// Returns with the owning proc lock held so its group and page table stay
+// alive until the caller finishes updating the shared address space.
+static pagetable_t
+page_lock_owner(int pid, struct proc **owner)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid && p->group != 0 &&
+        p->group->pid == pid) {
+      pagetable_t pagetable;
+
+      acquire(&p->group->address_space.lock);
+      pagetable = p->group->address_space.pagetable;
+      release(&p->group->address_space.lock);
+      if (pagetable != 0) {
+        *owner = p;
+        return pagetable;
+      }
+    }
+    release(&p->lock);
+  }
+  *owner = 0;
+  return 0;
+}
+
+static int
 page_valid_user_va(uint64 va, uint64 sz)
 {
   va = PGROUNDDOWN(va);
-  if (va >= sz || va >= TRAMPOLINE || va >= TRAPFRAME)
-    return 0;
-  if (va == TRAMPOLINE || va == TRAPFRAME)
+  if (va >= sz || va >= TRAPFRAME_BOTTOM)
     return 0;
   return 1;
 }
@@ -97,7 +145,7 @@ page_register(int pid, uint64 va, uint64 pa, int permissions)
   va = PGROUNDDOWN(va);
   pa = PGROUNDDOWN(pa);
   if (pid <= 0 || pa < (uint64)end || pa >= PHYSTOP ||
-      va >= TRAMPOLINE || va >= TRAPFRAME)
+      va >= TRAPFRAME_BOTTOM)
     return -1;
 
   acquire(&pagetracker.lock);
@@ -244,39 +292,52 @@ page_remove_process(int pid)
 {
   int removed = 0;
 
-  acquire(&pagetracker.lock);
-  for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
-    struct replacement_page *page = &pagetracker.pages[i];
-    if (page->state == PAGE_EVICTING || page->state == PAGE_LOADING) {
-      if (page->pid == pid)
+  for (;;) {
+    struct replacement_page *wait_page = 0;
+
+    acquire(&pagetracker.lock);
+    for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
+      struct replacement_page *page = &pagetracker.pages[i];
+      if (page->state != PAGE_FREE && page->pid == pid &&
+          (page->state == PAGE_EVICTING ||
+           page->state == PAGE_LOADING || page->active_users != 0)) {
         page->cleanup_requested = 1;
+        wait_page = page;
+        break;
+      }
+    }
+    if (wait_page != 0) {
+      release(&pagetracker.lock);
+      page_wait_for_change(wait_page, pid, 0, MAXVA);
       continue;
     }
-    if (page->active_users != 0)
-      continue;
-    if (page->state != PAGE_FREE && page->pid == pid) {
-      int slot = page->swap_slot;
-      if (page->state == PAGE_RESIDENT)
-        pagetracker.resident_count--;
-      page->pid = 0;
-      page->va = 0;
-      page->pa = 0;
-      page->arrival_sequence = 0;
-      page->last_use_sequence = 0;
-      page->state = PAGE_FREE;
-      page->dirty = 0;
-      page->swap_slot = -1;
-      page->eligible = 0;
-      page->original_permissions = 0;
-      page->active_users = 0;
-      page->cleanup_requested = 0;
-      removed++;
-      if (slot >= 0)
-        swap_free(slot);
+
+    for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
+      struct replacement_page *page = &pagetracker.pages[i];
+      if (page->state != PAGE_FREE && page->pid == pid) {
+        int slot = page->swap_slot;
+        if (page->state == PAGE_RESIDENT)
+          pagetracker.resident_count--;
+        page->pid = 0;
+        page->va = 0;
+        page->pa = 0;
+        page->arrival_sequence = 0;
+        page->last_use_sequence = 0;
+        page->state = PAGE_FREE;
+        page->dirty = 0;
+        page->swap_slot = -1;
+        page->eligible = 0;
+        page->original_permissions = 0;
+        page->active_users = 0;
+        page->cleanup_requested = 0;
+        removed++;
+        if (slot >= 0)
+          swap_free(slot);
+      }
     }
+    release(&pagetracker.lock);
+    return removed;
   }
-  release(&pagetracker.lock);
-  return removed;
 }
 
 int
@@ -335,29 +396,43 @@ page_pin(int pid, uint64 va)
   struct replacement_page *page;
 
   va = PGROUNDDOWN(va);
-  acquire(&pagetracker.lock);
-  page = page_find_locked(pid, va);
-  if (page == 0 || page->state != PAGE_RESIDENT ||
-      !page->eligible) {
+  for (;;) {
+    acquire(&pagetracker.lock);
+    page = page_find_locked(pid, va);
+    if (page != 0 && page->state == PAGE_RESIDENT && page->eligible) {
+      if (page->active_users == ~0U)
+        panic("page pin overflow");
+      page->active_users++;
+      release(&pagetracker.lock);
+      return 0;
+    }
+    if (page != 0 && (page->state == PAGE_EVICTING ||
+                      page->state == PAGE_LOADING)) {
+      release(&pagetracker.lock);
+      page_wait_for_change(page, pid, va, va + PGSIZE);
+      continue;
+    }
     release(&pagetracker.lock);
     return -1;
   }
-  page->active_users++;
-  release(&pagetracker.lock);
-  return 0;
 }
 
 void
 page_unpin(int pid, uint64 va)
 {
   struct replacement_page *page;
+  int wake = 0;
 
   va = PGROUNDDOWN(va);
   acquire(&pagetracker.lock);
   page = page_find_locked(pid, va);
-  if (page != 0 && page->active_users > 0)
+  if (page != 0 && page->active_users > 0) {
     page->active_users--;
+    wake = 1;
+  }
   release(&pagetracker.lock);
+  if (wake)
+    wakeup(page);
 }
 
 
@@ -444,36 +519,51 @@ page_remove_range(int pid, uint64 start, uint64 end)
 
   start = PGROUNDUP(start);
   end = PGROUNDUP(end);
-  acquire(&pagetracker.lock);
-  for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
-    struct replacement_page *page = &pagetracker.pages[i];
-    if (page->state != PAGE_FREE && page->pid == pid &&
-        page->va >= start && page->va < end &&
-        page->state != PAGE_EVICTING &&
-        page->state != PAGE_LOADING &&
-        page->active_users == 0) {
-      int slot = page->swap_slot;
-      if (page->state == PAGE_RESIDENT)
-        pagetracker.resident_count--;
-      page->pid = 0;
-      page->va = 0;
-      page->pa = 0;
-      page->arrival_sequence = 0;
-      page->last_use_sequence = 0;
-      page->state = PAGE_FREE;
-      page->dirty = 0;
-      page->swap_slot = -1;
-      page->eligible = 0;
-      page->original_permissions = 0;
-      page->active_users = 0;
-      page->cleanup_requested = 0;
-      removed++;
-      if (slot >= 0)
-        swap_free(slot);
+  for (;;) {
+    struct replacement_page *wait_page = 0;
+
+    acquire(&pagetracker.lock);
+    for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
+      struct replacement_page *page = &pagetracker.pages[i];
+      if (page_waiting_locked(page, pid, start, end)) {
+        page->cleanup_requested = 1;
+        wait_page = page;
+        break;
+      }
     }
+    if (wait_page != 0) {
+      release(&pagetracker.lock);
+      page_wait_for_change(wait_page, pid, start, end);
+      continue;
+    }
+
+    for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
+      struct replacement_page *page = &pagetracker.pages[i];
+      if (page->state != PAGE_FREE && page->pid == pid &&
+          page->va >= start && page->va < end) {
+        int slot = page->swap_slot;
+        if (page->state == PAGE_RESIDENT)
+          pagetracker.resident_count--;
+        page->pid = 0;
+        page->va = 0;
+        page->pa = 0;
+        page->arrival_sequence = 0;
+        page->last_use_sequence = 0;
+        page->state = PAGE_FREE;
+        page->dirty = 0;
+        page->swap_slot = -1;
+        page->eligible = 0;
+        page->original_permissions = 0;
+        page->active_users = 0;
+        page->cleanup_requested = 0;
+        removed++;
+        if (slot >= 0)
+          swap_free(slot);
+      }
+    }
+    release(&pagetracker.lock);
+    return removed;
   }
-  release(&pagetracker.lock);
-  return removed;
 }
 
 int
@@ -496,8 +586,7 @@ page_copy_for_fork(pagetable_t new, int oldpid, int newpid, uint64 va)
     if (parent->state == PAGE_EVICTING ||
         parent->state == PAGE_LOADING) {
       release(&pagetracker.lock);
-      sleep_prepare(parent);
-      sleep();
+      page_wait_for_change(parent, oldpid, va, va + PGSIZE);
       continue;
     }
     if (parent->state == PAGE_RESIDENT) {
@@ -619,13 +708,15 @@ page_evict_fifo(void)
   uint64 victim_va = 0;
   uint64 victim_pa = 0;
   uint64 victim_pid = 0;
+  pagetable_t pagetable;
   int slot = -1;
 
   acquire(&pagetracker.lock);
   for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
     struct replacement_page *page = &pagetracker.pages[i];
     if (page->state != PAGE_RESIDENT || !page->eligible ||
-        page->pid <= 0 || page->active_users != 0)
+        page->pid <= 0 || page->active_users != 0 ||
+        page->cleanup_requested)
       continue;
     if (victim == 0 ||
         page->arrival_sequence < victim->arrival_sequence)
@@ -647,12 +738,15 @@ page_evict_fifo(void)
       acquire(&pagetracker.lock);
       for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
         if (&pagetracker.pages[i] == victim &&
-            victim->state == PAGE_EVICTING) {
+            victim->state == PAGE_EVICTING &&
+            victim->pid == victim_pid && victim->va == victim_va &&
+            victim->pa == victim_pa) {
           victim->state = PAGE_RESIDENT;
           break;
         }
       }
       release(&pagetracker.lock);
+      wakeup(victim);
       return -1;
     }
     if (swap_write_page(slot, (void *)victim_pa) < 0) {
@@ -664,28 +758,26 @@ page_evict_fifo(void)
           victim->pa == victim_pa)
         victim->state = PAGE_RESIDENT;
       release(&pagetracker.lock);
+      wakeup(victim);
       return -1;
     }
   }
 
   struct proc *p = 0;
-  for (int i = 0; i < NPROC; i++) {
-    if (proc[i].pid == (int)victim_pid) {
-      p = &proc[i];
-      break;
-    }
-  }
+  pagetable = page_lock_owner((int)victim_pid, &p);
   if (p == 0) {
     if (slot >= 0)
       swap_free(slot);
     acquire(&pagetracker.lock);
-    if (victim->state == PAGE_EVICTING)
+    if (victim->state == PAGE_EVICTING &&
+        victim->pid == victim_pid && victim->va == victim_va &&
+        victim->pa == victim_pa)
       victim->state = PAGE_RESIDENT;
     release(&pagetracker.lock);
+    wakeup(victim);
     return -1;
   }
 
-  acquire(&p->lock);
   acquire(&pagetracker.lock);
   if (victim->state != PAGE_EVICTING ||
       victim->pid != victim_pid ||
@@ -695,24 +787,30 @@ page_evict_fifo(void)
     release(&p->lock);
     if (slot >= 0)
       swap_free(slot);
+    wakeup(victim);
     return -1;
   }
   if (victim->cleanup_requested) {
+    if (victim->state == PAGE_EVICTING)
+      victim->state = PAGE_RESIDENT;
     release(&pagetracker.lock);
     release(&p->lock);
     if (slot >= 0)
       swap_free(slot);
+    wakeup(victim);
     return -1;
   }
-  pte_t *pte = walk(p->pagetable, victim_va, 0);
+  pte_t *pte = walk(pagetable, victim_va, 0);
   if (p->state == UNUSED || pte == 0 ||
       (*pte & PTE_V) == 0 ||
       PTE2PA(*pte) != victim_pa) {
+    if (victim->state == PAGE_EVICTING)
+      victim->state = PAGE_RESIDENT;
+    release(&pagetracker.lock);
     release(&p->lock);
     if (slot >= 0)
       swap_free(slot);
-    victim->state = PAGE_RESIDENT;
-    release(&pagetracker.lock);
+    wakeup(victim);
     return -1;
   }
 
@@ -738,9 +836,10 @@ page_evict_fifo(void)
     victim->state = PAGE_FREE;
     victim->swap_slot = -1;
   }
-  release(&p->lock);
   release(&pagetracker.lock);
+  release(&p->lock);
 
+  wakeup(victim);
   kfree((void *)victim_pa);
   page_record_replacement();
   return 0;
@@ -764,21 +863,20 @@ page_set_policy(int policy)
         int pid = page->pid;
         uint64 va = page->va;
         uint64 pa = page->pa;
+        page->active_users++;
         release(&pagetracker.lock);
 
-        for (int j = 0; j < NPROC; j++) {
-          if (proc[j].pid == pid) {
-            acquire(&proc[j].lock);
-            pte_t *pte = walk(proc[j].pagetable, va, 0);
-            if (pte != 0 && (*pte & PTE_V) &&
-                PTE2PA(*pte) == pa)
-              *pte &= ~PTE_U;
-            if (pte != 0)
-              sfence_vma();
-            release(&proc[j].lock);
-            break;
-          }
+        struct proc *owner = 0;
+        pagetable_t pagetable = page_lock_owner(pid, &owner);
+        if (owner != 0) {
+          pte_t *pte = walk(pagetable, va, 0);
+          if (pte != 0 && (*pte & PTE_V) && PTE2PA(*pte) == pa)
+            *pte &= ~PTE_U;
+          if (pte != 0)
+            sfence_vma();
+          release(&owner->lock);
         }
+        page_unpin(pid, va);
         acquire(&pagetracker.lock);
       }
     }
@@ -820,6 +918,9 @@ page_handle_resident_fault(uint64 *pagetable, int pid, uint64 va, int read)
     release(&pagetracker.lock);
     return 0;
   }
+  if (page->active_users == ~0U)
+    panic("page pin overflow");
+  page->active_users++;
   if (pagetracker.access_sequence == ~0ULL) {
     release(&pagetracker.lock);
     panic("page access sequence overflow");
@@ -832,10 +933,13 @@ page_handle_resident_fault(uint64 *pagetable, int pid, uint64 va, int read)
 
   pte_t *pte = walk((pagetable_t)pagetable, va, 0);
   if (pte == 0 || (*pte & PTE_V) == 0 ||
-      PTE2PA(*pte) != pa)
+      PTE2PA(*pte) != pa) {
+    page_unpin(pid, va);
     return 0;
+  }
   *pte = PA2PTE(pa) | original_permissions | PTE_V | PTE_U;
   sfence_vma();
+  page_unpin(pid, va);
   return pa;
 }
 
@@ -846,7 +950,6 @@ page_restore_swapped(uint64 *pagetable, int pid, uint64 va, int read)
   uint64 pa;
   int slot;
   int permissions;
-  int was_loading;
 
   va = PGROUNDDOWN(va);
 
@@ -860,22 +963,16 @@ page_restore_swapped(uint64 *pagetable, int pid, uint64 va, int read)
       release(&pagetracker.lock);
       return pa;
     }
-    if (page->state == PAGE_LOADING) {
-      was_loading = 1;
-    } else if (page->state == PAGE_SWAPPED) {
-      was_loading = 0;
-    } else {
-      goto missing;
-    }
-    slot = page->swap_slot;
-    permissions = page->original_permissions;
-
-    if (was_loading) {
+    if (page->state == PAGE_EVICTING ||
+        page->state == PAGE_LOADING) {
       release(&pagetracker.lock);
-      sleep_prepare(page);
-      sleep();
+      page_wait_for_change(page, pid, va, va + PGSIZE);
       continue;
     }
+    if (page->state != PAGE_SWAPPED)
+      goto missing;
+    slot = page->swap_slot;
+    permissions = page->original_permissions;
 
     if (read == 0 && (permissions & PTE_W) == 0)
       goto missing;
@@ -947,7 +1044,6 @@ missing:
   page->swap_slot = -1;
   page->state = PAGE_RESIDENT;
   page->dirty = 0;
-  page->cleanup_requested = 0;
   pagetracker.resident_count++;
   release(&pagetracker.lock);
 
@@ -963,13 +1059,15 @@ page_evict_lru(void)
   uint64 victim_va = 0;
   uint64 victim_pa = 0;
   uint64 victim_pid = 0;
+  pagetable_t pagetable;
   int slot = -1;
 
   acquire(&pagetracker.lock);
   for (int i = 0; i < PAGE_MAX_TRACKED; i++) {
     struct replacement_page *page = &pagetracker.pages[i];
     if (page->state != PAGE_RESIDENT || !page->eligible ||
-        page->pid <= 0 || page->active_users != 0)
+        page->pid <= 0 || page->active_users != 0 ||
+        page->cleanup_requested)
       continue;
     if (victim == 0 ||
         page->last_use_sequence < victim->last_use_sequence)
@@ -989,36 +1087,42 @@ page_evict_lru(void)
     slot = swap_alloc();
     if (slot < 0) {
       acquire(&pagetracker.lock);
-      victim->state = PAGE_RESIDENT;
+      if (victim->state == PAGE_EVICTING &&
+          victim->pid == victim_pid &&
+          victim->va == victim_va && victim->pa == victim_pa)
+        victim->state = PAGE_RESIDENT;
       release(&pagetracker.lock);
+      wakeup(victim);
       return -1;
     }
     if (swap_write_page(slot, (void *)victim_pa) < 0) {
       swap_free(slot);
       acquire(&pagetracker.lock);
-      victim->state = PAGE_RESIDENT;
+      if (victim->state == PAGE_EVICTING &&
+          victim->pid == victim_pid &&
+          victim->va == victim_va && victim->pa == victim_pa)
+        victim->state = PAGE_RESIDENT;
       release(&pagetracker.lock);
+      wakeup(victim);
       return -1;
     }
   }
 
   struct proc *p = 0;
-  for (int i = 0; i < NPROC; i++) {
-    if (proc[i].pid == (int)victim_pid) {
-      p = &proc[i];
-      break;
-    }
-  }
+  pagetable = page_lock_owner((int)victim_pid, &p);
   if (p == 0) {
     if (slot >= 0)
       swap_free(slot);
     acquire(&pagetracker.lock);
-    victim->state = PAGE_RESIDENT;
+    if (victim->state == PAGE_EVICTING &&
+        victim->pid == victim_pid && victim->va == victim_va &&
+        victim->pa == victim_pa)
+      victim->state = PAGE_RESIDENT;
     release(&pagetracker.lock);
+    wakeup(victim);
     return -1;
   }
 
-  acquire(&p->lock);
   acquire(&pagetracker.lock);
   if (victim->state != PAGE_EVICTING ||
       victim->pid != victim_pid ||
@@ -1028,20 +1132,29 @@ page_evict_lru(void)
     release(&p->lock);
     if (slot >= 0)
       swap_free(slot);
+    wakeup(victim);
     return -1;
   }
-  pte_t *pte = walk(p->pagetable, victim_va, 0);
-  if (p->state == UNUSED || pte == 0 ||
-      (*pte & PTE_V) == 0 ||
-      PTE2PA(*pte) != victim_pa) {
+  if (victim->cleanup_requested) {
+    victim->state = PAGE_RESIDENT;
     release(&pagetracker.lock);
     release(&p->lock);
     if (slot >= 0)
       swap_free(slot);
-    acquire(&pagetracker.lock);
+    wakeup(victim);
+    return -1;
+  }
+  pte_t *pte = walk(pagetable, victim_va, 0);
+  if (p->state == UNUSED || pte == 0 ||
+      (*pte & PTE_V) == 0 ||
+      PTE2PA(*pte) != victim_pa) {
     if (victim->state == PAGE_EVICTING)
       victim->state = PAGE_RESIDENT;
     release(&pagetracker.lock);
+    release(&p->lock);
+    if (slot >= 0)
+      swap_free(slot);
+    wakeup(victim);
     return -1;
   }
   *pte = 0;
@@ -1064,6 +1177,7 @@ page_evict_lru(void)
   }
   release(&pagetracker.lock);
   release(&p->lock);
+  wakeup(victim);
   kfree((void *)victim_pa);
   page_record_replacement();
   return 0;

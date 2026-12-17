@@ -26,3 +26,10 @@
 #define SYS_schedwait 25
 #define SYS_schedstats 26
 #define SYS_pagectl 27
+#define SYS_clone 28
+#define SYS_thread_self 29
+#define SYS_thread_exit 30
+#define SYS_thread_join 31
+#define SYS_thread_mutex_init 32
+#define SYS_thread_mutex_lock 33
+#define SYS_thread_mutex_unlock 34

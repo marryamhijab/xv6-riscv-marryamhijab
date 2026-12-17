@@ -32,6 +32,72 @@ sys_fork(void)
 }
 
 uint64
+sys_clone(void)
+{
+  uint64 start, arg, stack, stack_size, return_to;
+
+  argaddr(0, &start);
+  argaddr(1, &arg);
+  argaddr(2, &stack);
+  argaddr(3, &stack_size);
+  argaddr(4, &return_to);
+  return kthread_create(start, arg, stack, stack_size, return_to);
+}
+
+uint64
+sys_thread_self(void)
+{
+  return (int)myproc()->tid;
+}
+
+uint64
+sys_thread_exit(void)
+{
+  uint64 retval;
+
+  argaddr(0, &retval);
+  kthread_exit(retval);
+}
+
+uint64
+sys_thread_join(void)
+{
+  int tid;
+  uint64 retval;
+
+  argint(0, &tid);
+  argaddr(1, &retval);
+  return kthread_join(tid, retval);
+}
+
+uint64
+sys_thread_mutex_init(void)
+{
+  uint64 mutex;
+
+  argaddr(0, &mutex);
+  return kthread_mutex_init(mutex);
+}
+
+uint64
+sys_thread_mutex_lock(void)
+{
+  uint64 mutex;
+
+  argaddr(0, &mutex);
+  return kthread_mutex_lock(mutex);
+}
+
+uint64
+sys_thread_mutex_unlock(void)
+{
+  uint64 mutex;
+
+  argaddr(0, &mutex);
+  return kthread_mutex_unlock(mutex);
+}
+
+uint64
 sys_wait(void)
 {
   uint64 p;
@@ -48,22 +114,8 @@ sys_sbrk(void)
 
   argint(0, &n);
   argint(1, &t);
-  addr = myproc()->sz;
-
-  if (t == SBRK_EAGER || n < 0) {
-    if (growproc(n) < 0) {
-      return -1;
-    }
-  } else {
-    // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
-    if (addr + n < addr)
-      return -1;
-    if (addr + n > TRAPFRAME)
-      return -1;
-    myproc()->sz += n;
-  }
+  if (proc_sbrk(n, t != SBRK_EAGER && n >= 0, &addr) < 0)
+    return -1;
   return addr;
 }
 
@@ -124,12 +176,13 @@ sys_sysinfo(void)
   argaddr(0, &addr);
   if (addr == 0)
     return -1;
-  if (addr >= p->sz || addr + sizeof(info) < addr ||
-      addr + sizeof(info) > p->sz)
+  if (addr >= p->address_space->sz || addr + sizeof(info) < addr ||
+      addr + sizeof(info) > p->address_space->sz)
     return -1;
 
   getprocstats(&info);
-  if (copyout(p->pagetable, p->sz, addr, (char *)&info,
+  if (copyout(p->address_space->pagetable, p->address_space->sz,
+              addr, (char *)&info,
               sizeof(info)) < 0)
     return -1;
   return 0;
@@ -161,9 +214,9 @@ sys_schedwait(void)
 
   argaddr(0, &status_addr);
   argaddr(1, &metrics_addr);
-  if (metrics_addr == 0 || metrics_addr >= p->sz ||
+  if (metrics_addr == 0 || metrics_addr >= p->address_space->sz ||
       metrics_addr + sizeof(struct sched_metrics) < metrics_addr ||
-      metrics_addr + sizeof(struct sched_metrics) > p->sz)
+      metrics_addr + sizeof(struct sched_metrics) > p->address_space->sz)
     return -1;
   return kschedwait(status_addr, metrics_addr);
 }
@@ -179,9 +232,10 @@ sys_schedstats(void)
   argint(1, &algorithm);
   argaddr(2, &stats_addr);
   if (operation == SCHEDSTATS_GET &&
-      (stats_addr == 0 || stats_addr >= p->sz ||
+      (stats_addr == 0 || stats_addr >= p->address_space->sz ||
        stats_addr + sizeof(struct sched_aggregate) < stats_addr ||
-       stats_addr + sizeof(struct sched_aggregate) > p->sz))
+       stats_addr + sizeof(struct sched_aggregate) >
+           p->address_space->sz))
     return -1;
   return kschedstats(operation, algorithm, stats_addr);
 }
@@ -213,7 +267,8 @@ sys_pagectl(void)
     if (stats_addr == 0)
       return -1;
     page_get_stats(&stats);
-    if (copyout(p->pagetable, p->sz, stats_addr,
+    if (copyout(p->address_space->pagetable,
+                p->address_space->sz, stats_addr,
                 (char *)&stats, sizeof(stats)) < 0)
       return -1;
     return 0;

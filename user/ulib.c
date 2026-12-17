@@ -5,6 +5,19 @@
 #include "kernel/vm.h"
 #include "user/user.h"
 
+static void
+thread_return(void)
+{
+  thread_exit(0);
+}
+
+int
+thread_create(void (*start)(void *), void *arg, void *stack,
+              uint64 stack_size)
+{
+  return clone(start, arg, stack, stack_size, thread_return);
+}
+
 //
 // wrapper so that it's OK if main() does not call exit().
 //

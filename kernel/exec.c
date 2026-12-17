@@ -36,6 +36,13 @@ kexec(char *path, char **argv)
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
 
+  acquire(&p->group->lock);
+  int unsupported_group_size = p->group->active_threads != 1 ||
+                               p->group->references != 1;
+  release(&p->group->lock);
+  if (unsupported_group_size)
+    return -1;
+
   begin_op();
 
   // Open the executable file.
@@ -72,6 +79,9 @@ kexec(char *path, char **argv)
     if (ph.vaddr + ph.memsz < ph.vaddr) {
       goto bad;
     }
+    if (ph.vaddr + ph.memsz > TRAPFRAME_BOTTOM) {
+      goto bad;
+    }
     if (ph.vaddr % PGSIZE != 0) {
       goto bad;
     }
@@ -90,12 +100,15 @@ kexec(char *path, char **argv)
   ip = 0;
 
   p = myproc();
-  uint64 oldsz = p->sz;
+  uint64 oldsz = p->address_space->sz;
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
   // Use the rest as the user stack.
   sz = PGROUNDUP(sz);
+  if (sz > TRAPFRAME_BOTTOM - (USERSTACK + 1) * PGSIZE) {
+    goto bad;
+  }
   uint64 sz1;
   if ((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK + 1) * PGSIZE, PTE_W)) ==
       0) {
@@ -141,22 +154,29 @@ kexec(char *path, char **argv)
   for (last = s = path; *s; s++)
     if (*s == '/')
       last = s + 1;
+  acquire(&p->group->lock);
+  safestrcpy(p->group->name, last, sizeof(p->group->name));
   safestrcpy(p->name, last, sizeof(p->name));
+  release(&p->group->lock);
 
   // Commit to the user image.
-  oldpagetable = p->pagetable;
+  acquiresleep(p->address_space->vm_lock);
+  oldpagetable = p->address_space->pagetable;
   page_remove_process(p->pid);
-  p->pagetable = pagetable;
-  p->sz = sz;
+  proc_sync_address_space(p, sz, pagetable);
+  p->user_stack_start = stackbase;
+  p->user_stack_end = sz;
+  releasesleep(p->address_space->vm_lock);
+  kthread_mutex_group_cleanup(p->group);
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer
-  proc_freepagetable(oldpagetable, oldsz);
+  proc_freepagetable(oldpagetable, oldsz, p->trapframe_va, 1);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 
 bad:
   if (pagetable)
-    proc_freepagetable(pagetable, sz);
+    proc_freepagetable(pagetable, sz, p->trapframe_va, 1);
   if (ip) {
     iunlockput(ip);
     end_op();

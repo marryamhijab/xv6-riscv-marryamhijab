@@ -11,6 +11,7 @@ struct stat;
 struct superblock;
 struct sysinfo;
 struct pagestats;
+struct thread_group;
 
 // bio.c
 void            binit(void);
@@ -84,11 +85,20 @@ void            printkinit(void);
 // proc.c
 int             cpuid(void);
 void            kexit(int);
+void            kthread_exit(uint64) __attribute__((noreturn));
 int             kfork(void);
+int             kthread_create(uint64, uint64, uint64, uint64, uint64);
+int             kthread_join(int, uint64);
+int             kthread_mutex_init(uint64);
+int             kthread_mutex_lock(uint64);
+int             kthread_mutex_unlock(uint64);
+void            kthread_mutex_group_cleanup(struct thread_group *);
 int             growproc(int);
+int             proc_sbrk(int, int, uint64 *);
+void            proc_sync_address_space(struct proc *, uint64, pagetable_t);
 void            proc_mapstacks(pagetable_t);
 pagetable_t     proc_pagetable(struct proc *);
-void            proc_freepagetable(pagetable_t, uint64);
+void            proc_freepagetable(pagetable_t, uint64, uint64, int);
 int             kkill(int);
 int             killed(struct proc*);
 void            setkilled(struct proc*);

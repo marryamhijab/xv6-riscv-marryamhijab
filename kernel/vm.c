@@ -18,6 +18,28 @@ extern char etext[]; // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+static uint64 vmfault_locked(pagetable_t, uint64, uint64, int);
+
+static uint64
+copy_user_page(pagetable_t pagetable, uint64 psz, uint64 va, int read,
+               struct proc *p, int *pinned)
+{
+  uint64 pa;
+
+  for (;;) {
+    *pinned = p != 0 && page_pin(p->group->pid, va) == 0;
+    pa = walkaddr(pagetable, va);
+    if (pa != 0)
+      return pa;
+    if (*pinned) {
+      page_unpin(p->group->pid, va);
+      *pinned = 0;
+    }
+    if (vmfault_locked(pagetable, psz, va, read) == 0)
+      return 0;
+  }
+}
+
 // Make a direct-map page table for the kernel.
 pagetable_t
 kvmmake(void)
@@ -246,7 +268,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
       return 0;
     }
     if (p != 0 &&
-        page_register(p->pid, a, (uint64)mem,
+        page_register(p->group->pid, a, (uint64)mem,
                       PTE_R | PTE_U | xperm) < 0 &&
         (xperm & PTE_X) == 0) {
       uvmunmap(pagetable, base,
@@ -382,29 +404,34 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
 {
   uint64 n, va0, pa0;
   pte_t *pte;
-  struct proc *p;
+  struct proc *p = myproc();
+  int vm_locked = 0;
+  int pinned;
+
+  if (p && p->address_space && p->address_space->vm_lock) {
+    acquiresleep(p->address_space->vm_lock);
+    vm_locked = 1;
+    if (pagetable == p->address_space->pagetable)
+      psz = p->address_space->sz;
+  }
+  if (len != 0 && (dstva + len < dstva || dstva + len > psz))
+    goto error;
 
   while (len > 0) {
     va0 = PGROUNDDOWN(dstva);
     if (va0 >= MAXVA)
-      return -1;
+      goto error;
 
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 0)) == 0) {
-        return -1;
-      }
-    }
-    p = myproc();
-    if (p != 0)
-      page_pin(p->pid, va0);
+    pa0 = copy_user_page(pagetable, psz, va0, 0, p, &pinned);
+    if (pa0 == 0)
+      goto error;
 
     pte = walk(pagetable, va0, 0);
     // forbid copyout over read-only user text pages.
     if ((*pte & PTE_W) == 0) {
-      if (p != 0)
-        page_unpin(p->pid, va0);
-      return -1;
+      if (pinned)
+        page_unpin(p->group->pid, va0);
+      goto error;
     }
 
     n = PGSIZE - (dstva - va0);
@@ -412,16 +439,24 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
     if (p != 0) {
-      page_mark_dirty(p->pid, va0);
-      page_mark_accessed(p->pid, va0);
-      page_unpin(p->pid, va0);
+      page_mark_dirty(p->group->pid, va0);
+      page_mark_accessed(p->group->pid, va0);
     }
+    if (pinned)
+      page_unpin(p->group->pid, va0);
 
     len -= n;
     src += n;
     dstva = va0 + PGSIZE;
   }
+  if (vm_locked)
+    releasesleep(p->address_space->vm_lock);
   return 0;
+
+error:
+  if (vm_locked)
+    releasesleep(p->address_space->vm_lock);
+  return -1;
 }
 
 // Copy from user to kernel.
@@ -432,31 +467,45 @@ copyin(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva, uint64 len)
 {
   uint64 n, va0, pa0;
   struct proc *p = myproc();
+  int vm_locked = 0;
+  int pinned;
 
+  if (p && p->address_space && p->address_space->vm_lock) {
+    acquiresleep(p->address_space->vm_lock);
+    vm_locked = 1;
+    if (pagetable == p->address_space->pagetable)
+      psz = p->address_space->sz;
+  }
   while (len > 0) {
+    if (srcva >= psz)
+      goto error;
     va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 1)) == 0) {
-        return -1;
-      }
-    }
-    if (p != 0)
-      page_pin(p->pid, va0);
+    pa0 = copy_user_page(pagetable, psz, va0, 1, p, &pinned);
+    if (pa0 == 0)
+      goto error;
     n = PGSIZE - (srcva - va0);
     if (n > len)
       n = len;
+    if (n > psz - srcva)
+      n = psz - srcva;
     memmove(dst, (void *)(pa0 + (srcva - va0)), n);
 
     len -= n;
     dst += n;
-    srcva = va0 + PGSIZE;
-    if (p != 0) {
-      page_mark_accessed(p->pid, va0);
-      page_unpin(p->pid, va0);
-    }
+    srcva += n;
+    if (p != 0)
+      page_mark_accessed(p->group->pid, va0);
+    if (pinned)
+      page_unpin(p->group->pid, va0);
   }
+  if (vm_locked)
+    releasesleep(p->address_space->vm_lock);
   return 0;
+
+error:
+  if (vm_locked)
+    releasesleep(p->address_space->vm_lock);
+  return -1;
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -470,20 +519,28 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
   uint64 n, va0, pa0;
   int got_null = 0;
   struct proc *proc = myproc();
+  int vm_locked = 0;
+  int pinned;
+
+  if (proc && proc->address_space && proc->address_space->vm_lock) {
+    acquiresleep(proc->address_space->vm_lock);
+    vm_locked = 1;
+    if (pagetable == proc->address_space->pagetable)
+      psz = proc->address_space->sz;
+  }
 
   while (got_null == 0 && max > 0) {
+    if (srcva >= psz)
+      goto error;
     va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 1)) == 0) {
-        return -1;
-      }
-    }
-    if (proc != 0)
-      page_pin(proc->pid, va0);
+    pa0 = copy_user_page(pagetable, psz, va0, 1, proc, &pinned);
+    if (pa0 == 0)
+      goto error;
     n = PGSIZE - (srcva - va0);
     if (n > max)
       n = max;
+    if (n > psz - srcva)
+      n = psz - srcva;
 
     char *p = (char *)(pa0 + (srcva - va0));
     while (n > 0) {
@@ -501,24 +558,31 @@ copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
     }
 
     srcva = va0 + PGSIZE;
-    if (proc != 0) {
-      page_mark_accessed(proc->pid, va0);
-      page_unpin(proc->pid, va0);
-    }
+    if (proc != 0)
+      page_mark_accessed(proc->group->pid, va0);
+    if (pinned)
+      page_unpin(proc->group->pid, va0);
   }
+  if (vm_locked)
+    releasesleep(proc->address_space->vm_lock);
   if (got_null) {
     return 0;
   } else {
     return -1;
   }
+
+error:
+  if (vm_locked)
+    releasesleep(proc->address_space->vm_lock);
+  return -1;
 }
 
 // allocate and map user memory if process is referencing a page
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
-uint64
-vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
+static uint64
+vmfault_locked(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
@@ -528,13 +592,13 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
   va = PGROUNDDOWN(va);
   page_record_fault();
   if (p != 0) {
-    mem = page_handle_resident_fault(pagetable, p->pid, va, read);
+    mem = page_handle_resident_fault(pagetable, p->group->pid, va, read);
     if (mem != 0)
       return mem;
-    mem = page_restore_swapped(pagetable, p->pid, va, read);
+    mem = page_restore_swapped(pagetable, p->group->pid, va, read);
     if (mem != 0)
       return mem;
-    if (page_find(p->pid, va))
+    if (page_find(p->group->pid, va))
       return 0;
   }
   if (ismapped(pagetable, va)) {
@@ -549,14 +613,33 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
     return 0;
   }
   if (p != 0 &&
-      page_register(p->pid, va, mem,
+      page_register(p->group->pid, va, mem,
                     PTE_W | PTE_U | PTE_R) < 0) {
     uvmunmap(pagetable, va, 1, 1);
     return 0;
   }
   if (p != 0 && read == 0)
-    page_mark_dirty(p->pid, va);
+    page_mark_dirty(p->group->pid, va);
   return mem;
+}
+
+uint64
+vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
+{
+  struct proc *p = myproc();
+  uint64 result;
+  int vm_locked = 0;
+
+  if (p && p->address_space && p->address_space->vm_lock) {
+    acquiresleep(p->address_space->vm_lock);
+    vm_locked = 1;
+    if (pagetable == p->address_space->pagetable)
+      psz = p->address_space->sz;
+  }
+  result = vmfault_locked(pagetable, psz, va, read);
+  if (vm_locked)
+    releasesleep(p->address_space->vm_lock);
+  return result;
 }
 
 int
